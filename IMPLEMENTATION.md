@@ -25,7 +25,9 @@ Lighting, shading, blending and transparency go on working on the index as befor
 **Script function (`core`).** `Draw.playerColor` stores a colour for the mod that called it. The latest call wins between mods. It ends when
 the mod is switched off or restarted, or the match ends. No command, record or hash changes, so it can't put players out of sync.
 
-**Rasteriser (`host`).** A pixel went from 8 to 16 bits: the index in the low byte, and in the high byte 0 or the owner plus 1.
+**Rasteriser (`host`).** While a colour is replaced, a pixel is 16 bits: the index in the low byte, and in the high byte 0 or the owner plus 1.
+Otherwise it is the 8-bit index alone, as in btm without the patch. The drawing code is written once, for either kind of pixel, and the compiler makes
+both versions. The game changes to the wide one when the first colour is replaced, and back when the last is given up.
 
 - A replaced colour is always drawn from the *blue* version of a texture. Some versions, black above all, have too few shades to
   recolour.
@@ -47,18 +49,29 @@ takes the old path.
 - **Shards kept the old colour**, as they are drawn as pictures and not as models, by another path.
 - **The megamap mod kept the old colour**, as it remembered `Draw.color`. That answer can now change in a match, so it asks again.
 - **A player that left lost the colour** when the settings changed.
+- **Everyone paid for it.** The first version always used 16-bit pixels, which made drawing 15 to 20% slower even with no mod. That is why there are
+  two kinds of pixel now.
 
 ## Checks
 
 - With no mod, 20 frames of a test battle (10 at 1024x768, 10 at 2560x1440) are byte for byte those of btm without the patch.
+- With two colours turned on and off twice in one match, the frames with them off are byte for byte those of btm without the patch too.
 - Tests cover the script function, the choice of cells, the palette and the window. The suites of `host` and `playtest`, the library
   tests of `host-window` and the client mod tests of `core` pass on Windows.
-- Not run: Linux and macOS builds, `host-window`'s Linux-only smoke program, the rest of `core`'s tests, btm's oracle kit, and a match over a network.
+- Not run here: the latest version in a real window (only without one, and by tests), Linux and macOS builds, `host-window`'s Linux-only
+  smoke program, the rest of `core`'s tests, btm's oracle kit, and a match over a network.
 
 ## Cost and limits
 
-- Drawing takes about 20 to 25% longer, with or without a mod, as pixels are twice the size: roughly 0.4 ms a frame at 1024x768 and 1 ms
-  at 2560x1440, on one machine.
+- With no colour replaced, no slowdown was measured. While one is, drawing takes about 25 to 35% longer. Drawing time of 250 frames of a small battle,
+  with no window, on one machine:
+
+  | | btm without the patch | No colour replaced | Two replaced |
+  | --- | --- | --- | --- |
+  | 1024x768 | 396 ms | 400 ms | 487 ms |
+  | 2560x1440 | 1010 ms | 1003 ms | 1367 ms |
+
+- A colour changed while the match is paused should reach the minimap's dots only when it goes on (from reading the code, not tried).
 - The menus, the lobby and the screens after a match show the game's ten colours.
 - What a script draws itself, such as the megamap's dots, uses the nearest colour of the palette.
 - There are still at most ten players, and two that share a colour number share the replacement.
