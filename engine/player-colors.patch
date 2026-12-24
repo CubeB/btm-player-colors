@@ -1,0 +1,2278 @@
+diff --git a/USER_GUIDE.md b/USER_GUIDE.md
+index 69bad32..45f668c 100644
+--- a/USER_GUIDE.md
++++ b/USER_GUIDE.md
+@@ -268,6 +268,7 @@ No mods ship with btm. Its source has a few as examples, to try or to start your
+ | [Hook](mods/hook/README.md) | `--client-mod` | With a building picked, hold X and drag to build a line, with Ctrl for rows. Hold X and press on a building to ring it |
+ | [Snap](mods/snap/README.md) | `--client-mod` | Metal extractors go to the best metal near the pointer, and reclaim orders to the wreck near it. Hold Alt to place exactly |
+ | [Hotkeys](mods/hotkeys/README.md) | `--client-mod` | Ctrl+B and Ctrl+F go to the next idle builder and factory, Ctrl+S selects armed units on the screen, and more |
++| [Player colours](mods/player-colors/README.md) | `--client-mod` | Shows players in colours the game doesn't have, true colours included, on your own screen. The colours are in the [mod menu](#the-mod-menu) |
+ | [Scale](mods/scale/README.md) | `--client-mod` | Makes the panels and the text larger on a dense screen, and the battle view larger or smaller. Both sizes are in the [mod menu](#the-mod-menu). The mouse wheel can zoom too, with `wheel_zoom` on |
+ | [TADR keys](mods/tadr-keys/README.md) | `--mod-set` | Gives unit and weapon keys of the TADR community patch their effect, for the mods that use them. Load it after those mods |
+ 
+diff --git a/core/src/play/client.rs b/core/src/play/client.rs
+index ce14caa..524e810 100644
+--- a/core/src/play/client.rs
++++ b/core/src/play/client.rs
+@@ -9,7 +9,7 @@ use super::machine::{ai32, au32, host, invoke_raw, ret_i32, Native};
+ use super::mem::Mem;
+ use super::present::set_fuel;
+ use super::routes::Module;
+-use super::view::layout::PlayerView as PV;
++use super::view::layout::{PlayerView as PV, ViewPlayer};
+ use crate::mods::session::{self, ScriptMod};
+ use crate::wasm::{AsContextMut, Engine, Error, Extern, Func, Store, Val};
+ use lua::{Arg, Enc, Failed, Inst};
+@@ -51,6 +51,8 @@ const DRAWWORLD: u32 = 8;
+ const SELECTION: u32 = 9;
+ /// The first of the nano particles' own colours (`specs/presentation-battle.md`, 4.D.4.5).
+ const NANO_FIRST: i32 = 161;
++/// The players' colours of the game.
++pub const COLORS: usize = 10;
+ 
+ /// The state record's words, by offset / 4 (`specs/client-lua.md`, section 2).
+ mod word {
+@@ -169,13 +171,15 @@ struct RunMod {
+     images: Vec<Option<draw::Image>>,
+     /// The nano particles' colours it gives, and the turn it gave them in: the latest are used.
+     nano: Option<(u32, Vec<i32>)>,
++    /// By the game's colour, the one it gives in its place, and the turn it gave it in: the latest are used.
++    player_colors: [Option<(u32, [u8; 3])>; COLORS],
+     /// The GAF files read in this frame or load, by path; None for one that is missing or broken.
+     banks: HashMap<Vec<u8>, Option<Arc<GafSource>>>,
+ }
+ 
+ impl RunMod {
+     fn new(def: ScriptMod, start_tick: i32) -> RunMod {
+-        RunMod { def, inst: None, start_tick, stale: false, errors: 0, said: HashSet::new(), tally: 0, commands: 0, spent: [0; 5], selection_failed: false, cover: false, map_rect: None, images: Vec::new(), nano: None, banks: HashMap::new() }
++        RunMod { def, inst: None, start_tick, stale: false, errors: 0, said: HashSet::new(), tally: 0, commands: 0, spent: [0; 5], selection_failed: false, cover: false, map_rect: None, images: Vec::new(), nano: None, player_colors: [None; COLORS], banks: HashMap::new() }
+     }
+     fn new_frame(&mut self) {
+         (self.tally, self.commands, self.spent, self.selection_failed) = (0, 0, [0; 5], false);
+@@ -228,6 +232,10 @@ pub struct Client {
+     ground: draw::Ground,
+     /// How many lists of nano colours the mods have given.
+     nano_turn: u32,
++    /// How many player colours the mods have given.
++    color_turn: u32,
++    /// By player, the number of its colour when it was last seen active in this match: what it leaves behind keeps that colour.
++    colors: [Option<u8>; COLORS],
+     /// By unit type, the words of its file's category key.
+     categories: HashMap<u32, Vec<Vec<u8>>>,
+ }
+@@ -400,6 +408,8 @@ impl Client {
+             script: Default::default(),
+             ground: Default::default(),
+             nano_turn: 0,
++            color_turn: 0,
++            colors: [None; COLORS],
+             categories: HashMap::new(),
+         })
+     }
+@@ -435,6 +445,7 @@ pub fn end_match(h: &mut Host) {
+     (cl.playing, cl.started, cl.covered, cl.scaled) = (false, false, false, false);
+     cl.menu = Default::default();
+     cl.scaled_by = [None; 2];
++    cl.colors = [None; COLORS];
+     cl.actions.clear();
+     cl.held = [false; 256];
+     cl.eaten = [false; 4];
+@@ -483,6 +494,7 @@ fn drop_mod(h: &mut Host, i: usize, why: &str, trapped: bool) {
+         cl.spare.extend(inst);
+     }
+     m.nano = None;
++    m.player_colors = [None; COLORS];
+     m.cover = false;
+     eprintln!("mods: client mod {} is dropped until it is set anew in the mod menu, or the match ends: {why}", m.def.name);
+ }
+@@ -596,6 +608,9 @@ fn count<C: AsContextMut<Data = Host>>(c: &mut C) -> usize {
+ pub fn input<C: AsContextMut<Data = Host>>(c: &mut C, state: u32, events: u32, n: i32) -> Result<i32, Error> {
+     let h = host(c);
+     let mem = h.mem;
++    if h.client.as_deref().is_some_and(|cl| cl.playing) {
++        note_colors(h);
++    }
+     let Some(cl) = h.client.as_deref_mut().filter(|cl| cl.playing) else { return Ok(n) };
+     cl.state = State::read(&mem, state);
+     let w = cl.state.w;
+@@ -821,6 +836,24 @@ fn nano(h: &Host, own: i32) -> i32 {
+     latest.map_or(own, |(_, v)| v[(own - NANO_FIRST).rem_euclid(v.len() as i32) as usize])
+ }
+ 
++/// By the game's colour, the red, green and blue that the running mods give it (`Draw.playerColor`).
++pub fn player_colors(h: &Host) -> [Option<[u8; 3]>; COLORS] {
++    let mods = h.client.as_deref().map_or(&[][..], |cl| &cl.mods);
++    std::array::from_fn(|c| mods.iter().filter_map(|m| m.player_colors[c]).max_by_key(|v| v.0).map(|v| v.1))
++}
++
++/// Notes the colours of the players that are active. A slot that never had one has colour 0, which is another player's.
++fn note_colors(h: &mut Host) {
++    let m = h.mem;
++    let Some(cl) = h.client.as_deref_mut() else { return };
++    for (i, color) in cl.colors.iter_mut().enumerate() {
++        let player = VIEW_BASE + (PV::players + ViewPlayer::SIZE * i) as u32;
++        if m.r8(player + ViewPlayer::active as u32) != 0 {
++            *color = Some(m.r8(player + ViewPlayer::color as u32));
++        }
++    }
++}
++
+ fn hook_keys(t: &mut Enc, cl: &Client) {
+     for (k, v) in ["shift", "ctrl", "alt"].into_iter().zip(cl.modifiers()) {
+         t.key(k).bool(v);
+diff --git a/core/src/play/client/api.rs b/core/src/play/client/api.rs
+index 6134b02..5ed96d5 100644
+--- a/core/src/play/client/api.rs
++++ b/core/src/play/client/api.rs
+@@ -270,6 +270,7 @@ pub const NAMES: &[(&str, Api)] = &[
+     ("Draw.site", draw::site),
+     ("Draw.color", draw::color),
+     ("Draw.nano", draw::nano),
++    ("Draw.playerColor", draw::player_color),
+     ("Image.pcx", draw::image_pcx),
+     ("Image.gaf", draw::image_gaf),
+     ("Image.pixels", draw::image_pixels),
+diff --git a/core/src/play/client/draw.rs b/core/src/play/client/draw.rs
+index e79e84d..4f944ad 100644
+--- a/core/src/play/client/draw.rs
++++ b/core/src/play/client/draw.rs
+@@ -2,7 +2,7 @@
+ //! presentation's own drawing is made of.
+ use super::api::{bad, coord, file, flag, footprint, int, ints, opt_int, sight_grid, text as text_arg, to_screen, unit_type, Out};
+ use super::lua::{Arg, Enc};
+-use super::{is_covered, map_size, read_bank, read_file, running, spend, test_sites, Cost};
++use super::{is_covered, map_size, note_colors, player_colors, read_bank, read_file, running, spend, test_sites, Cost};
+ use crate::play::host::{Host, VIEW_BASE};
+ use crate::play::machine::host;
+ use crate::play::present::display::{hb, inter, name_field, Display, LiveOp, Pic};
+@@ -223,14 +223,25 @@ pub fn site(c: C, a: &[Arg], _: &mut Enc) -> Out {
+     Ok(())
+ }
+ 
+-/// A player's colour: the middle of its logo on the minimap, whose frames are by colour.
+-pub fn color(c: C, a: &[Arg], o: &mut Enc) -> Out {
++/// Where the view has the player that argument 1 is the index of.
++fn player_arg(a: &[Arg]) -> Out<u32> {
+     let player = int(a, 0)?;
+     if !(0..PV::players_N as i32).contains(&player) {
+         return bad("no such player");
+     }
++    Ok(VIEW_BASE + (PV::players + ViewPlayer::SIZE * player as usize) as u32)
++}
++
++/// The palette index of a player's colour: the nearest to the one a mod gave it, else the middle of its logo on the minimap, whose
++/// frames are by colour.
++pub fn color(c: C, a: &[Arg], o: &mut Enc) -> Out {
++    let player = player_arg(a)?;
+     let h = host(c);
+-    let frame = h.mem.r8(VIEW_BASE + (PV::players + ViewPlayer::SIZE * player as usize + ViewPlayer::color) as u32) as i32;
++    let frame = h.mem.r8(player + ViewPlayer::color as u32) as i32;
++    if let Some(rgb) = player_colors(h).get(frame as usize).copied().flatten() {
++        o.int(running(h).0.ground.nearest(rgb.map(i32::from)));
++        return Ok(());
++    }
+     if let Some(v) = running(h).0.ground.colors.get(&frame) {
+         o.int(*v);
+         return Ok(());
+@@ -242,6 +253,30 @@ pub fn color(c: C, a: &[Arg], o: &mut Enc) -> Out {
+     Ok(())
+ }
+ 
++/// The red, green and blue a player's colour is shown in from now on; the game's own again without them.
++pub fn player_color(c: C, a: &[Arg], _: &mut Enc) -> Out {
++    player_arg(a)?;
++    let rgb = if matches!(a.get(1), None | Some(Arg::Nil)) {
++        None
++    } else {
++        let v = [int(a, 1)?, int(a, 2)?, int(a, 3)?];
++        if v.iter().any(|v| !(0..=255).contains(v)) {
++            return bad("red, green and blue are from 0 to 255");
++        }
++        Some(v.map(|v| v as u8))
++    };
++    let h = host(c);
++    note_colors(h);
++    let cl = running(h).0;
++    cl.color_turn += 1;
++    let given = rgb.map(|v| (cl.color_turn, v));
++    let color = cl.colors[int(a, 0)? as usize];
++    if let Some(slot) = color.and_then(|v| cl.mods[cl.cur].player_colors.get_mut(v as usize)) {
++        *slot = given;
++    }
++    Ok(())
++}
++
+ /// The colours of the nano particles from now on, in turn; their own again without any.
+ pub fn nano(c: C, a: &[Arg], _: &mut Enc) -> Out {
+     let colors = if matches!(a.first(), None | Some(Arg::Nil)) { &[][..] } else { ints(a, 0)? };
+diff --git a/core/src/play/client/test.rs b/core/src/play/client/test.rs
+index 050da40..97d0b61 100644
+--- a/core/src/play/client/test.rs
++++ b/core/src/play/client/test.rs
+@@ -391,6 +391,39 @@ fn nano_particles_take_the_colours_given_last() {
+     assert_eq!(colours(&mut g), [161, 162, 163, 164]);
+ }
+ 
++#[test]
++fn a_player_is_shown_in_the_colour_given_last() {
++    let _one = lock();
++    let mut g = Game::new(&[
++        "Draw.playerColor(1, 212, 255, 30) Draw.playerColor(2, 9, 9, 9)",
++        "local n = 0 Client.on('frame', function() n = n + 1 if n == 1 then Draw.playerColor(1, 1, 2, 3) else Draw.playerColor(1) end end)",
++        "Client.on('frame', function()
++            for _, a in ipairs({{10, 0, 0, 0}, {-1, 0, 0, 0}, {1, 256, 0, 0}, {1, 0, -1, 0}, {1, 0, 0}, {1, 0.5, 0, 0}}) do
++              if pcall(Draw.playerColor, table.unpack(a)) then error('no', 0) end
++            end
++            error('refused', 0)
++          end)",
++    ]);
++    // player 1 has colour 4, and nobody is in slot 2
++    let player = VIEW_BASE + (PV::players + ViewPlayer::SIZE) as u32;
++    let h = g.m.store.data_mut();
++    h.mem.w8(player + ViewPlayer::active as u32, 1);
++    h.mem.w8(player + ViewPlayer::color as u32, 4);
++    let only = |rgb| std::array::from_fn(|c| if c == 4 { rgb } else { None });
++    assert_eq!(player_colors(g.m.store.data()), only(None));
++    g.input(&[]);
++    assert_eq!(player_colors(g.m.store.data()), only(Some([1, 2, 3])));
++    assert_eq!(g.said(2), ["refused"]);
++    g.input(&[]);
++    assert_eq!(player_colors(g.m.store.data()), only(Some([212, 255, 30])));
++    // the player leaves: a mod that starts anew can still give what is left of it a colour
++    g.m.store.data_mut().mem.w8(player + ViewPlayer::active as u32, 0);
++    start_mod(&mut g.m.store, 0).unwrap();
++    assert_eq!(player_colors(g.m.store.data()), only(Some([212, 255, 30])));
++    drop_mod(g.m.store.data_mut(), 0, "a test", false);
++    assert_eq!(player_colors(g.m.store.data()), only(None));
++}
++
+ /// Calls the presentation's own fuel export.
+ fn fuel(g: &mut Game, set: Option<i64>) -> i64 {
+     let i = g.m.store.data().mods[Module::Presentation as usize].instance.unwrap();
+diff --git a/core/src/play/live.rs b/core/src/play/live.rs
+index cbe5866..6f9a5a6 100644
+--- a/core/src/play/live.rs
++++ b/core/src/play/live.rs
+@@ -17,6 +17,8 @@ pub struct Packet {
+     pub sounds: Vec<String>,
+     /// The map of a match that has just been loaded.
+     pub map: Option<String>,
++    /// By a player's colour, the red, green and blue that a client script shows it in (`specs/client-lua.md`, section 4.15).
++    pub player_colors: [Option<[u8; 3]>; 10],
+ }
+ 
+ pub trait Front {
+@@ -218,6 +220,10 @@ impl<F: Front> Live<'_, F> {
+             st.scopes.clear();
+         }
+         let out = s.draw(c, tick, steps, view, ev)?;
++        #[cfg(feature = "mods")]
++        let player_colors = super::super::client::player_colors(host(c));
++        #[cfg(not(feature = "mods"))]
++        let player_colors = [None; 10];
+         let st = host(c).present.get_or_insert_with(Default::default);
+         let p = Packet {
+             frame: s.frame,
+@@ -227,6 +233,7 @@ impl<F: Front> Live<'_, F> {
+             cursor: st.disp.frame.cursor.clone(),
+             sounds: std::mem::take(&mut st.sound),
+             map: self.map.take(),
++            player_colors,
+         };
+         if !self.front.present(p) {
+             self.closed = true;
+diff --git a/host-window/src/bin/smoke.rs b/host-window/src/bin/smoke.rs
+index 7bf30f0..a5a9abd 100644
+--- a/host-window/src/bin/smoke.rs
++++ b/host-window/src/bin/smoke.rs
+@@ -322,7 +322,7 @@ fn gate_frame(game: &Path, list: &Path, tick: i32) -> Result<(Vec<u8>, Vec<u8>),
+         trace: -1,
+     };
+     advance(&mut run, &lines, tick);
+-    Ok((run.r.tab.pal.to_vec(), run.r.targets["screen"].pix.clone()))
++    Ok((run.r.tab.pal.to_vec(), run.r.targets["screen"].pix.iter().map(|&p| p as u8).collect()))
+ }
+ 
+ // ---- part B: the conversion and the scaling
+diff --git a/host-window/src/cursor.rs b/host-window/src/cursor.rs
+index ece00e2..2a12702 100644
+--- a/host-window/src/cursor.rs
++++ b/host-window/src/cursor.rs
+@@ -2,7 +2,7 @@
+ 
+ use std::collections::HashMap;
+ 
+-use btm_raster::raster::{decode_name, name_str, Renderer, Target};
++use btm_raster::raster::{decode_name, name_str, Px, Renderer, Target};
+ 
+ /// A made, unknown or target picture: one frame, named as it is.
+ fn is_single(picture: &str) -> bool {
+@@ -11,7 +11,7 @@ fn is_single(picture: &str) -> bool {
+ 
+ /// The frames' durations of each cursor entry seen, and the two scratch frames the cursor is drawn on (kept between calls).
+ #[derive(Default)]
+-pub struct FrameCounts(HashMap<String, Vec<u16>>, [Vec<u8>; 2]);
++pub struct FrameCounts(HashMap<String, Vec<u16>>, [Vec<Px>; 2]);
+ 
+ impl FrameCounts {
+     /// The durations of a GAF entry's frames, up to the first that cannot be read.
+@@ -132,7 +132,7 @@ pub fn picture_pixels(
+     let (xs, ys) = (x.to_string(), y.to_string());
+     let (ws, hs) = (w.to_string(), h.to_string());
+     let size = (w * h) as usize;
+-    for (k, fill) in [0u8, 255u8].into_iter().enumerate() {
++    for (k, fill) in [0, 255].into_iter().enumerate() {
+         let mut pix = std::mem::take(&mut counts.1[k]);
+         pix.clear();
+         pix.resize(size, fill);
+@@ -161,7 +161,7 @@ pub fn picture_pixels(
+             for xx in bx0..bx1 {
+                 let i = (yy * w + xx) as usize;
+                 if a[i] == b[i] {
+-                    out.push((xx, yy, a[i]));
++                    out.push((xx, yy, a[i] as u8));
+                 }
+             }
+         }
+diff --git a/host-window/src/display.rs b/host-window/src/display.rs
+index 92d9d47..7d84311 100644
+--- a/host-window/src/display.rs
++++ b/host-window/src/display.rs
+@@ -60,6 +60,35 @@ impl Under {
+     }
+ }
+ 
++/// The pixels in a player's colour that is replaced (specs/host-window.md, section 4.4, "Replaced player colours").
++#[derive(PartialEq, Eq, Debug)]
++pub struct Players {
++    /// A byte for each pixel of the frame: 0, or the number of the palette it is shown in, from 1.
++    pub owners: Vec<u8>,
++    /// The same of the picture under the frame; empty for none.
++    pub under: Vec<u8>,
++    /// Those palettes, one after the other.
++    pub palettes: Vec<u8>,
++}
++
++impl Players {
++    /// The most palettes there can be.
++    pub const MOST: usize = 10;
++
++    /// Whether its parts fit a frame and the picture under it.
++    pub fn fits(&self, frame: usize, under: Option<&Under>) -> bool {
++        let palettes = self.palettes.len() / 1024;
++        self.palettes.len().is_multiple_of(1024)
++            && (1..=Self::MOST).contains(&palettes)
++            && self.owners.len() == frame
++            && self.under.len() == under.map_or(0, |u| u.pixels.len())
++            && [&self.owners, &self.under]
++                .into_iter()
++                .flatten()
++                .all(|&o| o as usize <= palettes)
++    }
++}
++
+ pub struct Display {
+     kind: Option<Kind>,
+     size: (usize, usize),
+@@ -72,6 +101,7 @@ pub struct Display {
+     cursor: Vec<(i32, i32, u8)>,
+     cursor_at: CursorAt,
+     under: Option<Arc<Under>>,
++    players: Option<Arc<Players>>,
+     /// Changes whenever what the window shows changes: the frame, the palette, the cursor or the mode.
+     serial: u64,
+     /// The frame on the screen was locked since it was last shown.
+@@ -93,6 +123,7 @@ impl Default for Display {
+             cursor: Vec::new(),
+             cursor_at: CursorAt::Fixed(0, 0),
+             under: None,
++            players: None,
+             serial: 0,
+             front_touched: false,
+             palette_dirty: false,
+@@ -118,6 +149,7 @@ pub struct Frame {
+     pub pixels: Vec<u8>,
+     pub palette: [u8; 1024],
+     pub under: Option<Arc<Under>>,
++    pub players: Option<Arc<Players>>,
+ }
+ 
+ impl Display {
+@@ -134,6 +166,7 @@ impl Display {
+             pixels: self.shown.clone(),
+             palette: self.shown_pal,
+             under: self.under.clone(),
++            players: self.players.clone(),
+         });
+         let origin = match self.cursor_at {
+             CursorAt::Fixed(x, y) => (x, y),
+@@ -176,6 +209,16 @@ impl Display {
+         self.serial += 1;
+     }
+ 
++    /// The replaced player colours of the frames from here on, unless they don't fit them and the picture under them, which is
++    /// set first.
++    pub fn set_players(&mut self, players: Option<Players>) {
++        let frame = self.size.0 * self.size.1;
++        self.players = players
++            .filter(|p| p.fits(frame, self.under.as_deref()))
++            .map(Arc::new);
++        self.serial += 1;
++    }
++
+     pub fn is_set_up(&self) -> bool {
+         self.kind.is_some()
+     }
+@@ -208,6 +251,7 @@ impl Display {
+         self.size = (w, h);
+         self.serial += 1;
+         self.under = None;
++        self.players = None;
+         self.cursor.clear();
+         self.shown = vec![0; w * h];
+         self.back = vec![0; if self.kind.is_some() { w * h } else { 0 }];
+@@ -229,6 +273,7 @@ impl Display {
+         self.front = Vec::new();
+         self.pal = [0; 1024];
+         self.under = None;
++        self.players = None;
+         self.cursor.clear();
+         self.shown.fill(0);
+         self.shown_pal = [0; 1024];
+diff --git a/host-window/src/gpu.rs b/host-window/src/gpu.rs
+index 40166a0..1a291ee 100644
+--- a/host-window/src/gpu.rs
++++ b/host-window/src/gpu.rs
+@@ -8,13 +8,16 @@
+ //! is not covered by section 4.4: it is drawn sharp-bilinear, whole blocks with their edges blended, so that its pixels are even.
+ //!
+ //! A picture under the frame (`Under`) is converted to a texture of its own. The frame's index texture then has a second byte a
+-//! pixel, not 0 where the picture shows; the frame texture has alpha 0 there, and the scaling step draws the picture at its own
+-//! scale behind it.
++//! pixel, with bit 7 set where the picture shows; the frame texture has alpha 0 there, and the scaling step draws the picture at
++//! its own scale behind it.
++//!
++//! With replaced player colours (`Players`) the index textures have the second byte too: its low bits are the row of the palette
++//! texture that the pixel is shown in, 0 for the palette.
+ 
+ use std::collections::HashMap;
+ use std::sync::Arc;
+ 
+-use crate::display::Under;
++use crate::display::{Players, Under};
+ use crate::keys::Fit;
+ 
+ pub const W: u32 = 640;
+@@ -48,10 +51,10 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+ @fragment
+ fn convert(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+     let i = textureLoad(index_tex, vec2<i32>(pos.xy), 0);
+-    if (i.g != 0u) {
++    if ((i.g & 128u) != 0u) {
+         return vec4<f32>(0.0);
+     }
+-    let c = textureLoad(palette_tex, vec2<i32>(i32(i.r), 0), 0);
++    let c = textureLoad(palette_tex, vec2<i32>(i32(i.r), i32(i.g & 127u)), 0);
+     return vec4<f32>(f32(c.r), f32(c.g), f32(c.b), 255.0) / 255.0;
+ }
+ 
+@@ -144,6 +147,9 @@ fn scale(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+ /// The bytes of the shader's `Params`.
+ const PARAMS_SIZE: u64 = 64;
+ 
++/// The bit of an index texture's second byte for a pixel that shows the picture under the frame.
++const CLEAR: u8 = 128;
++
+ /// The colour of the border and the letterbox (free).
+ const BORDER: [f32; 4] = [0.05, 0.05, 0.08, 1.0];
+ 
+@@ -223,6 +229,8 @@ pub use fixture::{arm, Outcome};
+ 
+ /// What is made anew when the frame takes another size.
+ struct Sized {
++    /// The index textures have the second byte for `Players`.
++    owned: bool,
+     index_tex: wgpu::Texture,
+     frame_tex: wgpu::Texture,
+     cursor_tex: wgpu::Texture,
+@@ -292,11 +300,11 @@ impl Sized {
+     fn new(
+         device: &wgpu::Device,
+         (w, h): (u32, u32),
+-        src_layout: &wgpu::BindGroupLayout,
+-        shade_layout: &wgpu::BindGroupLayout,
++        [src_layout, shade_layout]: [&wgpu::BindGroupLayout; 2],
+         palette_tex: &wgpu::Texture,
+         params_buf: &wgpu::Buffer,
+         under: Option<(u32, u32)>,
++        owned: bool,
+     ) -> Sized {
+         use wgpu::{TextureFormat as F, TextureUsages as U};
+         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+@@ -322,7 +330,7 @@ impl Sized {
+                 "under index",
+                 w,
+                 h,
+-                F::R8Uint,
++                if owned { F::Rg8Uint } else { F::R8Uint },
+                 U::TEXTURE_BINDING | U::COPY_DST,
+             );
+             let colour_tex = tex(
+@@ -345,7 +353,7 @@ impl Sized {
+             "index",
+             w,
+             h,
+-            if under.is_some() {
++            if under.is_some() || owned {
+                 F::Rg8Uint
+             } else {
+                 F::R8Uint
+@@ -394,6 +402,7 @@ impl Sized {
+             ],
+         });
+         Sized {
++            owned,
+             index_tex,
+             frame_tex,
+             cursor_tex,
+@@ -447,7 +456,7 @@ impl Gpu {
+             &device,
+             "palette",
+             256,
+-            1,
++            1 + Players::MOST as u32,
+             F::Rgba8Uint,
+             U::TEXTURE_BINDING | U::COPY_DST,
+         );
+@@ -518,11 +527,11 @@ impl Gpu {
+         let sized = Sized::new(
+             &device,
+             size,
+-            &src_layout,
+-            &shade_layout,
++            [&src_layout, &shade_layout],
+             &palette_tex,
+             &params_buf,
+             None,
++            false,
+         );
+         let g = Gpu {
+             instance,
+@@ -595,41 +604,62 @@ impl Gpu {
+             return;
+         }
+         self.size = size;
+-        self.make_sized(None);
++        self.make_sized(None, false);
+     }
+ 
+-    fn make_sized(&mut self, under: Option<(u32, u32)>) {
++    fn make_sized(&mut self, under: Option<(u32, u32)>, owned: bool) {
+         self.sized = Sized::new(
+             &self.device,
+             self.size,
+-            &self.src_layout,
+-            &self.shade_layout,
++            [&self.src_layout, &self.shade_layout],
+             &self.palette_tex,
+             &self.params_buf,
+             under,
++            owned,
+         );
+         self.cursor_on = false;
+         self.cursor_layer = Vec::new();
+     }
+ 
+-    /// Send the frame up with the picture under it, if any. A change of that picture's size takes the cursor away.
+-    pub fn upload_frame(&mut self, pixels: &[u8], under: Option<&Under>) {
++    /// Send the frame up with the picture under it and the replaced player colours, if any. A change of that picture's size, or
++    /// of whether there are such colours, takes the cursor away.
++    pub fn upload_frame(
++        &mut self,
++        pixels: &[u8],
++        under: Option<&Under>,
++        players: Option<&Players>,
++    ) {
+         let under = under.filter(|u| u.fits(self.size));
+-        let size = under.map(|u| u.size);
+-        if self.sized.under.as_ref().map(|u| u.size) != size {
+-            self.make_sized(size);
++        let players = players.filter(|p| p.fits(pixels.len(), under));
++        let (size, owned) = (under.map(|u| u.size), players.is_some());
++        if (self.sized.under.as_ref().map(|u| u.size), self.sized.owned) != (size, owned) {
++            self.make_sized(size, owned);
++        }
++        if let Some(p) = players {
++            self.upload_palettes(1, &p.palettes);
++        }
++        let pairs = |pixels: &[u8], owners: &[u8]| -> Vec<u8> {
++            pixels.iter().zip(owners).flat_map(|(&i, &o)| [i, o]).collect()
++        };
++        if let (Some(u), Some(t)) = (under, &self.sized.under) {
++            self.rect = u.rect;
++            match players {
++                Some(p) => self.upload_bytes(&t.index_tex, u.size, 2, &pairs(&u.pixels, &p.under)),
++                None => self.upload_bytes(&t.index_tex, u.size, 1, &u.pixels),
++            }
+         }
+-        let (Some(u), Some(t)) = (under, &self.sized.under) else {
+-            return self.upload_indices(pixels);
++        let mut both = match (under, players) {
++            (None, None) => return self.upload_indices(pixels),
++            (_, Some(p)) => pairs(pixels, &p.owners),
++            _ => pixels.iter().flat_map(|&i| [i, 0]).collect(),
+         };
+-        self.rect = u.rect;
+-        self.upload_bytes(&t.index_tex, u.size, 1, &u.pixels);
+-        let mut both: Vec<u8> = pixels.iter().flat_map(|&i| [i, 0]).collect();
+-        let (x, y, w, _) = u.rect;
+-        for (row, clear) in u.clear.chunks_exact(w as usize).enumerate() {
+-            let at = (y as usize + row) * self.size.0 as usize + x as usize;
+-            for (i, &c) in clear.iter().enumerate() {
+-                both[(at + i) * 2 + 1] = c;
++        if let Some(u) = under {
++            let (x, y, w, _) = u.rect;
++            for (row, clear) in u.clear.chunks_exact(w as usize).enumerate() {
++                let at = (y as usize + row) * self.size.0 as usize + x as usize;
++                for i in (0..clear.len()).filter(|&i| clear[i] != 0) {
++                    both[(at + i) * 2 + 1] = CLEAR;
++                }
+             }
+         }
+         self.upload_bytes(&self.sized.index_tex, self.size, 2, &both);
+@@ -659,17 +689,26 @@ impl Gpu {
+ 
+     /// Send the palette up: 256 entries of four bytes.
+     pub fn upload_palette(&self, entries: &[u8]) {
++        self.upload_palettes(0, entries);
++    }
++
++    /// Send whole palettes up, to the rows from `row` on.
++    fn upload_palettes(&self, row: u32, entries: &[u8]) {
++        let rows = entries.len() as u32 / 1024;
+         self.queue.write_texture(
+-            self.palette_tex.as_image_copy(),
++            wgpu::TexelCopyTextureInfo {
++                origin: wgpu::Origin3d { x: 0, y: row, z: 0 },
++                ..self.palette_tex.as_image_copy()
++            },
+             entries,
+             wgpu::TexelCopyBufferLayout {
+                 offset: 0,
+                 bytes_per_row: Some(1024),
+-                rows_per_image: Some(1),
++                rows_per_image: Some(rows),
+             },
+             wgpu::Extent3d {
+                 width: 256,
+-                height: 1,
++                height: rows,
+                 depth_or_array_layers: 1,
+             },
+         );
+@@ -1107,7 +1146,7 @@ mod tests {
+                 .collect()
+         };
+         // twice as large, each picture pixel is a window pixel, but where the frame lies over it and outside the rect
+-        g.upload_frame(&[7; 48], Some(&under));
++        g.upload_frame(&[7; 48], Some(&under), None);
+         let out = red(&mut g, (16, 12));
+         assert_eq!(take_failure(), None);
+         for (i, &c) in out.iter().enumerate() {
+@@ -1123,7 +1162,27 @@ mod tests {
+         // at the frame's own size a window pixel is the mean of four
+         let out = red(&mut g, (8, 6));
+         assert!((122..=123).contains(&out[2 * 8 + 3]));
+-        g.upload_frame(&[7; 48], None);
++        g.upload_frame(&[7; 48], None, None);
+         assert!(red(&mut g, (16, 12)).iter().all(|&c| c == 7));
++        // the pixels of a replaced colour take its palette, in the frame and in the picture under it
++        let mut owners = vec![0u8; 48];
++        owners[0] = 2;
++        let players = |under: Vec<u8>| Players {
++            owners: owners.clone(),
++            under,
++            palettes: [[50u8; 1024], [200u8; 1024]].concat(),
++        };
++        g.upload_frame(&[7; 48], None, Some(&players(Vec::new())));
++        let out = red(&mut g, (8, 6));
++        assert_eq!((out[0], out[1]), (200, 7));
++        let mut inner = vec![0u8; 64];
++        inner[63] = 1;
++        g.upload_frame(&[7; 48], Some(&under), Some(&players(inner)));
++        let out = red(&mut g, (16, 12));
++        assert_eq!(take_failure(), None);
++        assert_eq!((out[0], out[2], out[9 * 16 + 10], out[9 * 16 + 11]), (200, 7, 162, 50));
++        // colours that don't fit the picture under the frame are left out
++        g.upload_frame(&[7; 48], Some(&under), Some(&players(Vec::new())));
++        assert_eq!(red(&mut g, (16, 12))[0], 7);
+     }
+ }
+diff --git a/host-window/src/listplayer.rs b/host-window/src/listplayer.rs
+index 0a68000..1f3aa56 100644
+--- a/host-window/src/listplayer.rs
++++ b/host-window/src/listplayer.rs
+@@ -8,7 +8,7 @@ use std::path::Path;
+ use btm_raster::run::{make_renderer, next_frame, Run};
+ 
+ use crate::cursor::{cursor_pixels, FrameCounts};
+-use crate::display::{CursorAt, Under};
++use crate::display::{CursorAt, Players, Under};
+ use crate::slots::{
+     host_frame_lock, host_frame_present, host_frame_present_rect, host_frame_unlock,
+     host_palette_create, host_palette_get, HostFrame,
+@@ -69,7 +69,7 @@ impl ListPlayer {
+             .r
+             .targets
+             .get("screen")
+-            .map(|t| t.pix.clone())
++            .map(|t| t.pix.iter().map(|&p| p as u8).collect())
+             .unwrap_or_else(|| vec![0; 640 * 480]);
+         let palette = self.run.r.tab.pal.to_vec();
+         // The cursor line closes the frame: `cursor <picture> <x> <y>`, or `cursor - - -`.
+@@ -104,16 +104,17 @@ pub fn present(pixels: &[u8], palette: &[u8], cursor: Overlay) {
+ 
+ /// `present` with the cursor's pixels relative to `at`.
+ pub fn present_at(pixels: &[u8], palette: &[u8], cursor: Overlay, at: CursorAt) {
+-    present_over(pixels, palette, cursor, at, None);
++    present_over(pixels, palette, cursor, at, None, None);
+ }
+ 
+-/// `present_at` with a picture under the frame.
++/// `present_at` with a picture under the frame, and with players' colours of its own.
+ pub fn present_over(
+     pixels: &[u8],
+     palette: &[u8],
+     cursor: Overlay,
+     at: CursorAt,
+     under: Option<Under>,
++    players: Option<Players>,
+ ) {
+     unsafe {
+         // The palette is sent when the display's own differs (or there is no display to ask yet): a display closed and set
+@@ -144,6 +145,7 @@ pub fn present_over(
+         let mut d = lock(&shared().display);
+         d.set_cursor(cursor, at);
+         d.set_under(under);
++        d.set_players(players);
+         d.kind() == Some(crate::display::Kind::Windowed)
+     };
+     if windowed {
+diff --git a/host-window/src/winsys.rs b/host-window/src/winsys.rs
+index 588749d..3039544 100644
+--- a/host-window/src/winsys.rs
++++ b/host-window/src/winsys.rs
+@@ -358,7 +358,8 @@ fn show(w: &mut Win, snap: Snapshot, from_present: bool, round: u32) {
+     if let Some(f) = snap.frame {
+         w.gpu.resize(f.size);
+         w.gpu.upload_palette(&f.palette);
+-        w.gpu.upload_frame(&f.pixels, f.under.as_deref());
++        w.gpu
++            .upload_frame(&f.pixels, f.under.as_deref(), f.players.as_deref());
+         w.gpu.convert_frame();
+         w.shown_serial = snap.serial;
+     }
+diff --git a/host/src/formats.rs b/host/src/formats.rs
+index aca1bd9..cc57731 100644
+--- a/host/src/formats.rs
++++ b/host/src/formats.rs
+@@ -1,5 +1,7 @@
+ //! GAF, 3DO, font and TNT readers.
+ 
++use crate::raster::{owner, Px};
++
+ #[derive(Clone, Default)]
+ pub struct Picture {
+     pub w: i32,
+@@ -10,12 +12,30 @@ pub struct Picture {
+     pub compressed: u8,
+     pub blend: u8,
+     pub pix: Vec<u8>,
++    /// The player's colour each cell is in, as the high byte of a pixel has it (`raster::owned`); empty for none.
++    pub owners: Vec<u8>,
+     /// Present cells of a compressed picture (1 present); empty for an uncompressed one.
+     pub mask: Vec<u8>,
+     pub layers: Vec<Picture>,
+ }
+ 
+ impl Picture {
++    /// A cell as a pixel of a target.
++    #[inline]
++    pub fn px(&self, i: usize) -> Px {
++        self.get(i).unwrap_or(0)
++    }
++    /// `px`, or None for a cell the picture hasn't.
++    #[inline]
++    pub fn get(&self, i: usize) -> Option<Px> {
++        let owner = self.owners.get(i).copied().unwrap_or(0);
++        self.pix.get(i).map(|&v| v as Px | (owner as Px) << 8)
++    }
++    /// A picture of a target's pixels.
++    pub fn of_pixels(w: i32, h: i32, pix: &[Px]) -> Picture {
++        let owners = if pix.iter().any(|&p| owner(p) != 0) { pix.iter().map(|&p| owner(p)).collect() } else { Vec::new() };
++        Picture { w, h, pix: pix.iter().map(|&p| p as u8).collect(), owners, ..Default::default() }
++    }
+     #[inline]
+     pub fn present(&self, i: usize) -> bool {
+         if self.compressed != 0 {
+@@ -450,13 +470,13 @@ impl Tnt {
+     }
+ 
+     /// `out.len()` pixels of a tile's row `r` from column `c`, each as `tile_pixel` gives it.
+-    pub fn tile_row(&self, tile: i32, r: usize, c: usize, out: &mut [u8]) {
++    pub fn tile_row(&self, tile: i32, r: usize, c: usize, out: &mut [Px]) {
+         let at = self.tileset.wrapping_add(1024usize.wrapping_mul(tile.max(0) as usize)).wrapping_add(r * 32).wrapping_add(c);
+         match at.checked_add(out.len()).and_then(|end| self.data.get(at..end)) {
+-            Some(s) => out.copy_from_slice(s),
++            Some(s) => out.iter_mut().zip(s).for_each(|(o, &v)| *o = v as Px),
+             None => {
+                 for (i, o) in out.iter_mut().enumerate() {
+-                    *o = self.data.get(at.wrapping_add(i)).copied().unwrap_or(0);
++                    *o = self.data.get(at.wrapping_add(i)).copied().unwrap_or(0) as Px;
+                 }
+             }
+         }
+diff --git a/host/src/items.rs b/host/src/items.rs
+index c246377..e81e5ba 100644
+--- a/host/src/items.rs
++++ b/host/src/items.rs
+@@ -39,7 +39,7 @@ impl Renderer {
+                     pix.push(t.get(x, y));
+                 }
+             }
+-            return Some(Rc::new(Picture { w, h, xo: 0, yo: 0, transparent: 255, pix, ..Default::default() }));
++            return Some(Rc::new(Picture { transparent: 255, ..Picture::of_pixels(w, h, &pix) }));
+         }
+         self.picture(raw)
+     }
+@@ -67,14 +67,14 @@ impl Renderer {
+         let arg = |i: usize| -> i32 { f.get(i).map(|s| pnum(s)).unwrap_or(0) };
+         match kind {
+             "clear" => {
+-                let c = arg(0) as u8;
++                let c = arg(0) as u8 as Px;
+                 let t = self.target_mut(tname);
+                 for p in t.pix.iter_mut() {
+                     *p = c;
+                 }
+             }
+             "fill" => {
+-                let c = arg(0) as u8;
++                let c = arg(0) as u8 as Px;
+                 let t = self.target_mut(tname);
+                 let (xa, xb) = (x0.max(0), x1.min(t.w));
+                 for y in y0.max(0)..y1.min(t.h) {
+@@ -84,7 +84,7 @@ impl Renderer {
+                 }
+             }
+             "pixel" => {
+-                let (x, y, c) = (arg(0), arg(1), arg(2) as u8);
++                let (x, y, c) = (arg(0), arg(1), arg(2) as u8 as Px);
+                 if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                     self.target_mut(tname).set(x, y, c);
+                 }
+@@ -97,7 +97,7 @@ impl Renderer {
+                 for y in y0.max(0)..y1.min(t.h) {
+                     if xa < xb {
+                         for p in &mut t.pix[(y * t.w + xa) as usize..(y * t.w + xb) as usize] {
+-                            *p = g[*p as usize];
++                            *p = g[index(*p)] as Px;
+                         }
+                     }
+                 }
+@@ -110,10 +110,10 @@ impl Renderer {
+                 for y in y0.max(0)..y1.min(t.h) {
+                     for x in x0.max(0)..x1.min(t.w) {
+                         let i = (y * t.w + x) as usize;
+-                        let c = t.pix[i] as i32;
++                        let c = index(t.pix[i]) as i32;
+                         let idx = if c >= 128 { row * 256 + c - 256 } else { row * 256 + c };
+                         if idx >= 0 && (idx as usize) < table.len() {
+-                            t.pix[i] = table[idx as usize];
++                            t.pix[i] = owned(table[idx as usize], t.pix[i]);
+                         }
+                     }
+                 }
+@@ -151,25 +151,25 @@ impl Renderer {
+                 let lines = [(rx0, ry0, rx1, ry0), (rx1, ry0, rx1, ry1), (rx0, ry1, rx1, ry1), (rx0, ry0, rx0, ry1)];
+                 for &(ax, ay, bx, by) in &lines {
+                     if kind == "outline" {
+-                        draw_line(t, &clip, ax, ay, bx, by, |t, x, y| t.set(x, y, a4 as u8));
++                        draw_line(t, &clip, ax, ay, bx, by, |t, x, y| t.set(x, y, a4 as u8 as Px));
+                     } else {
+                         let row = (a4 as usize) & 31;
+                         draw_line(t, &clip, ax, ay, bx, by, |t, x, y| {
+                             if x >= 0 && y >= 0 && x < t.w && y < t.h {
+                                 let i = (y * t.w + x) as usize;
+-                                t.pix[i] = light[row * 256 + t.pix[i] as usize];
++                                t.pix[i] = owned(light[row * 256 + index(t.pix[i])], t.pix[i]);
+                             }
+                         });
+                     }
+                 }
+             }
+             "line" => {
+-                let (ax, ay, bx, by, c) = (arg(0), arg(1), arg(2), arg(3), arg(4) as u8);
++                let (ax, ay, bx, by, c) = (arg(0), arg(1), arg(2), arg(3), arg(4) as u8 as Px);
+                 let t = self.target_mut(tname);
+                 draw_line(t, &clip, ax, ay, bx, by, |t, x, y| t.set(x, y, c));
+             }
+             "circle" => {
+-                let (cx, cy, rad, c) = (arg(0), arg(1), arg(2), arg(3) as u8);
++                let (cx, cy, rad, c) = (arg(0), arg(1), arg(2), arg(3) as u8 as Px);
+                 let st = self.sin_t.clone();
+                 let t = self.target_mut(tname);
+                 let (mut px, mut py) = (cx.wrapping_add(rad), cy);
+@@ -183,7 +183,7 @@ impl Renderer {
+                 }
+             }
+             "circle_dashed" => {
+-                let (cx, cy, rad, c, dashes, start) = (arg(0), arg(1), arg(2), arg(3) as u8, arg(4), arg(5));
++                let (cx, cy, rad, c, dashes, start) = (arg(0), arg(1), arg(2), arg(3) as u8 as Px, arg(4), arg(5));
+                 if dashes < 1 {
+                     return;
+                 }
+@@ -209,7 +209,7 @@ impl Renderer {
+                 }
+             }
+             "polygon" => {
+-                let c = arg(0) as u8;
++                let c = arg(0) as u8 as Px;
+                 let v: Vec<EV> = f[1.min(f.len())..]
+                     .iter()
+                     .map(|s| {
+@@ -248,7 +248,7 @@ impl Renderer {
+                 } else if let Some(s) = this.targets.get(src) {
+                     blit_copy(&mut t, (x0, y0, x1, y1), &s.pix, s.w, s.h, bx, by);
+                 } else {
+-                    let z = vec![0u8; 640 * 480];
++                    let z = vec![0; 640 * 480];
+                     blit_copy(&mut t, (x0, y0, x1, y1), &z, 640, 480, bx, by);
+                 }
+                 });
+@@ -256,9 +256,9 @@ impl Renderer {
+             "copy" => {
+                 let src = f.get(0).copied().unwrap_or("");
+                 let (sx0, sy0, sx1, sy1, dx, dy) = (arg(1), arg(2), arg(3), arg(4), arg(5), arg(6));
+-                let (sw, sh, spix): (i32, i32, Vec<u8>) = match self.targets.get(src) {
++                let (sw, sh, spix): (i32, i32, Vec<Px>) = match self.targets.get(src) {
+                     Some(s) => (s.w, s.h, s.pix.clone()),
+-                    None => (640, 480, vec![0u8; 640 * 480]),
++                    None => (640, 480, vec![0; 640 * 480]),
+                 };
+                 let t = self.target_mut(tname);
+                 let (sx1, sy1) = (sx1 as i64, sy1 as i64);
+@@ -285,7 +285,7 @@ impl Renderer {
+                     let (ilo, jlo) = ((-(x0 as i64)).max(0), (-(y0 as i64)).max(0));
+                     for j in jlo..h.min(th - y0 as i64) {
+                         for i in ilo..w.min(tw - x0 as i64) {
+-                            if let Some(&v) = p.pix.get((j * w + i) as usize) {
++                            if let Some(v) = p.get((j * w + i) as usize) {
+                                 t.set((x0 as i64 + i) as i32, (y0 as i64 + j) as i32, v);
+                             }
+                         }
+@@ -334,7 +334,7 @@ impl Renderer {
+             SK::Sprite => {
+                 for l in layers {
+                     if layered && l.blend != 0 {
+-                        draw_cells(&mut t, clip, l, x, y, |d, s| *d = blend[s as usize * 256 + *d as usize]);
++                        draw_cells(&mut t, clip, l, x, y, |d, s| *d = blended(blend, s, *d));
+                     } else {
+                         copy_cells(&mut t, clip, l, x, y);
+                     }
+@@ -346,13 +346,13 @@ impl Renderer {
+                     let oy = y.wrapping_sub(p.yo);
+                     for ty in clip.t.max(oy).max(0)..(clip.b.wrapping_add(1)).min(oy.wrapping_add(p.h)).min(t.h) {
+                         for tx in clip.l.max(ox).max(0)..(clip.r.wrapping_add(1)).min(ox.wrapping_add(p.w)).min(t.w) {
+-                            t.pix[(ty * t.w + tx) as usize] = p.pix[((ty - oy) * p.w + (tx - ox)) as usize];
++                            t.pix[(ty * t.w + tx) as usize] = p.px(((ty - oy) * p.w + (tx - ox)) as usize);
+                         }
+                     }
+                 } else {
+                     for l in layers {
+                         if layered && l.blend != 0 {
+-                            draw_cells(&mut t, clip, l, x, y, |d, s| *d = blend[s as usize * 256 + *d as usize]);
++                            draw_cells(&mut t, clip, l, x, y, |d, s| *d = blended(blend, s, *d));
+                         } else {
+                             copy_cells(&mut t, clip, l, x, y);
+                         }
+@@ -361,7 +361,7 @@ impl Renderer {
+             }
+             SK::Blend => {
+                 for l in layers {
+-                    draw_cells(&mut t, clip, l, x, y, |d, s| *d = blend[s as usize * 256 + *d as usize]);
++                    draw_cells(&mut t, clip, l, x, y, |d, s| *d = blended(blend, s, *d));
+                 }
+             }
+             SK::Gray => {
+@@ -370,16 +370,16 @@ impl Renderer {
+                         if layered && l.compressed != 0 {
+                             continue;
+                         }
+-                        draw_cells(&mut t, clip, l, x, y, |d, _| *d = gray[*d as usize]);
++                        draw_cells(&mut t, clip, l, x, y, |d, _| *d = gray[index(*d)] as Px);
+                     }
+                 }
+             }
+             SK::Shadow => {
+                 for l in layers {
+                     draw_cells(&mut t, clip, l, x, y, |d, s| {
+-                        let row = s as i32 - 79;
++                        let row = index(s) as i32 - 79;
+                         if row >= 0 && row < 32 {
+-                            *d = light[row as usize * 256 + *d as usize];
++                            *d = owned(light[row as usize * 256 + index(*d)], *d);
+                         }
+                     });
+                 }
+@@ -387,11 +387,11 @@ impl Renderer {
+             SK::Lit(row) => {
+                 if layered {
+                     for l in layers {
+-                        draw_cells(&mut t, clip, l, x, y, |d, s| *d = blend[s as usize * 256 + *d as usize]);
++                        draw_cells(&mut t, clip, l, x, y, |d, s| *d = blended(blend, s, *d));
+                     }
+                 } else if p.compressed != 0 {
+                     let row = (row & 31) as usize;
+-                    draw_cells(&mut t, clip, p, x, y, |d, s| *d = light[row * 256 + s as usize]);
++                    draw_cells(&mut t, clip, p, x, y, |d, s| *d = owned(light[row * 256 + index(s)], s));
+                 } else {
+                     // uncompressed: the key is the row, the light table is read at 256*s + d
+                     let ox = x.wrapping_sub(p.xo);
+@@ -401,9 +401,9 @@ impl Renderer {
+                             let s = p.pix[((ty - oy) * p.w + (tx - ox)) as usize];
+                             if s as i32 != row {
+                                 let di = (ty * t.w + tx) as usize;
+-                                let idx = s as usize * 256 + t.pix[di] as usize;
++                                let idx = s as usize * 256 + index(t.pix[di]);
+                                 if idx < light.len() {
+-                                    t.pix[di] = light[idx];
++                                    t.pix[di] = owned(light[idx], t.pix[di]);
+                                 }
+                             }
+                         }
+@@ -460,7 +460,7 @@ impl Renderer {
+         fill_spans(&v, clip, |x, y, a| {
+             let off = quad_offset(w, a[0], a[1]);
+             if off >= 0 {
+-                if let Some(&b) = pic.pix.get(off as usize) {
++                if let Some(b) = pic.get(off as usize) {
+                     t.set(x, y, b);
+                 }
+             }
+@@ -472,7 +472,7 @@ impl Renderer {
+             return;
+         }
+         let fname = name_str(&decode_name(f[0]));
+-        let (fore, back, key) = (pnum(f[1]) as u8, pnum(f[2]) as u8, pnum(f[3]) as u8);
++        let (fore, back, key) = (pnum(f[1]) as u8 as Px, pnum(f[2]) as u8 as Px, pnum(f[3]) as u8 as Px);
+         let (x, y) = (pnum(f[4]), pnum(f[5]));
+         let raw = if f[6] == "-" { Vec::new() } else { decode_name(f[6]) };
+         let font = match self.font(&fname) {
+@@ -561,7 +561,7 @@ fn terrain_cells(map: &crate::formats::Tnt, t: &mut Target, y: i32, xa: i32, xb:
+             continue;
+         }
+         let tile = map.tile_at(mx / 32, my / 32);
+-        t.pix[(y * t.w + x) as usize] = map.tile_pixel(tile, (my % 32) as usize, (mx % 32) as usize);
++        t.pix[(y * t.w + x) as usize] = map.tile_pixel(tile, (my % 32) as usize, (mx % 32) as usize) as Px;
+     }
+ }
+ 
+@@ -577,7 +577,7 @@ pub fn quad_offset(w: i32, u: i32, v: i32) -> i64 {
+     }
+ }
+ 
+-fn blit_copy(t: &mut Target, a: (i32, i32, i32, i32), spix: &[u8], sw: i32, sh: i32, bx: i32, by: i32) {
++fn blit_copy(t: &mut Target, a: (i32, i32, i32, i32), spix: &[Px], sw: i32, sh: i32, bx: i32, by: i32) {
+     let (xa, xb) = (a.0.max(0), a.2.min(t.w));
+     // a row at a time when the source columns take no wrap and the source holds all its pixels
+     let plain = xa >= xb
+diff --git a/host/src/model.rs b/host/src/model.rs
+index 1f64a78..d58a1df 100644
+--- a/host/src/model.rs
++++ b/host/src/model.rs
+@@ -65,12 +65,12 @@ pub struct Pic2 {
+     pub h: i32,
+     pub xo: i32,
+     pub yo: i32,
+-    pub c: Vec<u8>,
++    pub c: Vec<Px>,
+     pub d: Vec<u8>,
+ }
+ 
+ impl Pic2 {
+-    fn new(w: i32, h: i32, xo: i32, yo: i32, fill: u8) -> Pic2 {
++    fn new(w: i32, h: i32, xo: i32, yo: i32, fill: Px) -> Pic2 {
+         let (w, h) = if (w.max(0) as i64) * (h.max(0) as i64) > (1 << 26) { (0, 0) } else { (w, h) };
+         let n = (w.max(0) * h.max(0)) as usize;
+         Pic2 { w, h, xo, yo, c: vec![fill; n], d: vec![0u8; n] }
+@@ -265,8 +265,8 @@ fn bounds(p: &Posed, pred: impl Fn(&PI) -> bool, f: impl Fn(i32, i32, i32) -> (i
+ 
+ #[derive(Clone)]
+ enum Mode {
+-    Flat(u8),
+-    Shaded(u8),
++    Flat(Px),
++    Shaded(Px),
+     Tex(Rc<Picture>),
+     LitTex(Rc<Picture>),
+ }
+@@ -327,15 +327,15 @@ fn fill_face(pic: &mut Pic2, fv: &[FV], mode: &Mode, shade: &[u8], nodepth: bool
+                 }
+                 c[idx] = match mode {
+                     Mode::Flat(col) => *col,
+-                    Mode::Shaded(col) => shade[((((a[1] >> 16) << 8) + *col as i32) as usize) & 8191],
++                    Mode::Shaded(col) => shade[((((a[1] >> 16) << 8) + *col as i32) as usize) & 8191] as Px,
+                     Mode::Tex(t) => {
+                         let i = tex_index(if tw_over != 0 { tw_over } else { t.w }, a[2], a[3]);
+-                        if i >= 0 { t.pix.get(i as usize).copied().unwrap_or(0) } else { 0 }
++                        if i >= 0 { t.px(i as usize) } else { 0 }
+                     }
+                     Mode::LitTex(t) => {
+                         let i = tex_index(if tw_over != 0 { tw_over } else { t.w }, a[2], a[3]);
+-                        let texel = if i >= 0 { t.pix.get(i as usize).copied().unwrap_or(0) } else { 0 };
+-                        if nodepth { texel } else { shade[(texel as i32 + (a[1] >> 16) * 256) as usize & 8191] }
++                        let texel = if i >= 0 { t.px(i as usize) } else { 0 };
++                        if nodepth { texel } else { owned(shade[(index(texel) as i32 + (a[1] >> 16) * 256) as usize & 8191], texel) }
+                     }
+                 };
+             }
+@@ -446,8 +446,9 @@ impl Renderer {
+         }
+     }
+ 
+-    /// The texture picture of a face's texture name; None when the face is flat.
+-    fn texture(&mut self, name: &str, colour: i32, live: bool) -> Option<Rc<Picture>> {
++    /// The texture picture of a face's texture name; None when the face is flat. `owned`: a player texture is in a player's
++    /// colour, and not the one frame every projectile has.
++    fn texture(&mut self, name: &str, colour: i32, live: bool, owned: bool) -> Option<Rc<Picture>> {
+         let t = self.tex_name(name)?;
+         let (file, entry, g) = (t.file.clone(), t.entry, t.gaf.clone()?);
+         let nf = g.entries[entry].frames.len();
+@@ -457,6 +458,11 @@ impl Renderer {
+             if colour < 0 || colour >= 10 {
+                 return None;
+             }
++            if owned {
++                if let Some(p) = self.replaced_frame(&file, entry, colour as usize, false) {
++                    return Some(p);
++                }
++            }
+             colour as usize
+         } else if nf >= 2 {
+             if live {
+@@ -483,12 +489,12 @@ impl Renderer {
+     fn face_mode(&mut self, tex: &Option<String>, colour_word: i32, colour: i32, live: bool) -> Result<(Mode, bool), ()> {
+         // Ok((mode, flat)); Err: draws nothing (a textured face whose frame is missing)
+         match tex {
+-            None => Ok((Mode::Flat(colour_word as u8), true)),
++            None => Ok((Mode::Flat(colour_word as u8 as Px), true)),
+             Some(name) => {
+                 if self.tex_name(name).is_none() {
+                     return Ok((Mode::Flat(209), true));
+                 }
+-                match self.texture(name, colour, live) {
++                match self.texture(name, colour, live, true) {
+                     Some(p) => Ok((Mode::Tex(p), false)),
+                     None => Err(()),
+                 }
+@@ -635,13 +641,13 @@ impl Renderer {
+         let bw = big.w;
+         for y in 0..h {
+             for x in 0..w {
+-                let a = big.c[((2 * y) * bw + 2 * x) as usize] as usize;
+-                let b2 = big.c[((2 * y) * bw + 2 * x + 1) as usize] as usize;
+-                let c = big.c[((2 * y + 1) * bw + 2 * x) as usize] as usize;
+-                let d = big.c[((2 * y + 1) * bw + 2 * x + 1) as usize] as usize;
+-                let p1 = self.tab.blend[256 * a + b2] as usize;
+-                let p2 = self.tab.blend[256 * c + d] as usize;
+-                pic.c[(y * w + x) as usize] = self.tab.blend[256 * p1 + p2];
++                let a = big.c[((2 * y) * bw + 2 * x) as usize];
++                let b2 = big.c[((2 * y) * bw + 2 * x + 1) as usize];
++                let c = big.c[((2 * y + 1) * bw + 2 * x) as usize];
++                let d = big.c[((2 * y + 1) * bw + 2 * x + 1) as usize];
++                let p1 = blended(&self.tab.blend, a, b2);
++                let p2 = blended(&self.tab.blend, c, d);
++                pic.c[(y * w + x) as usize] = blended(&self.tab.blend, p1, p2);
+                 pic.d[(y * w + x) as usize] = big.d[((2 * y) * bw + 2 * x) as usize];
+             }
+         }
+@@ -685,7 +691,7 @@ impl Renderer {
+         while r < kept.h && row < h {
+             for i in 0..n.max(0) {
+                 if r >= 0 && sc + i >= 0 && sc + i < kept.w {
+-                    if kept.color[(r * kept.w + sc + i) as usize] != 1 {
++                    if index(kept.color[(r * kept.w + sc + i) as usize]) != 1 {
+                         let lin = row as i64 * w as i64 + dc as i64 + i as i64;
+                         if lin >= 0 && (lin as usize) < pic.c.len() {
+                             pic.c[lin as usize] = 1;
+@@ -727,7 +733,7 @@ impl Renderer {
+         };
+         let low = if level < 4 { 0 } else { level - 4 };
+         for i in 0..pic.c.len() {
+-            if pic.c[i] == 1 {
++            if index(pic.c[i]) == 1 {
+                 continue;
+             }
+             let dp = pic.d[i];
+@@ -741,7 +747,7 @@ impl Renderer {
+             if act == -2 {
+                 pic.c[i] = 1;
+             } else if act >= 0 {
+-                pic.c[i] = act as u8;
++                pic.c[i] = act as u8 as Px;
+             }
+         }
+         // the outline
+@@ -773,7 +779,7 @@ impl Renderer {
+                                 let idx = (y * pic.w + x) as usize;
+                                 let zb = (z >> 16) as u8;
+                                 if pic.d[idx] <= zb {
+-                                    pic.c[idx] = c2;
++                                    pic.c[idx] = c2 as Px;
+                                     pic.d[idx] = zb;
+                                 }
+                             }
+@@ -814,7 +820,7 @@ impl Renderer {
+             let pic = self.build_kept(&m, &ps, &it, bias, !build, noz);
+             self.kept.insert(
+                 key.clone(),
+-                Kept { w: pic.w, h: pic.h, xo: pic.xo, yo: pic.yo, color: pic.c, depth: pic.d, has_depth: !noz, shadow: None },
++                Kept { w: pic.w, h: pic.h, xo: pic.xo, yo: pic.yo, player: it.colour, color: pic.c, depth: pic.d, has_depth: !noz, shadow: None },
+             );
+         }
+         let wy = whole(it.w[1]);
+@@ -839,9 +845,9 @@ impl Renderer {
+             let sy = it.y.wrapping_add(wy >> 1).wrapping_sub(g >> 1);
+             if it.has('h') && !noz {
+                 let k = &this.kept[&key];
+-                let mut c = vec![1u8; k.color.len()];
++                let mut c = vec![1; k.color.len()];
+                 for i in 0..k.color.len() {
+-                    if k.color[i] != 1 && k.depth[i] > 125 {
++                    if index(k.color[i]) != 1 && k.depth[i] > 125 {
+                         c[i] = 0;
+                     }
+                 }
+@@ -862,9 +868,9 @@ impl Renderer {
+             } else if !it.has('v') {
+                 let k = &this.kept[&key];
+                 let d = sea - wy;
+-                let mut c = vec![1u8; k.color.len()];
++                let mut c = vec![1; k.color.len()];
+                 for i in 0..k.color.len() {
+-                    if k.color[i] != 1 {
++                    if index(k.color[i]) != 1 {
+                         c[i] = 0;
+                         if !noz && d > 0 && k.depth[i] <= ((d + bias) as u8) {
+                             c[i] = 1;
+@@ -880,7 +886,7 @@ impl Renderer {
+             let shadow = this.kept.get_mut(&key).and_then(|k| k.shadow.take());
+             this.kept.insert(
+                 key.clone(),
+-                Kept { w: pic.w, h: pic.h, xo: pic.xo, yo: pic.yo, color: pic.c, depth: pic.d, has_depth: !noz, shadow },
++                Kept { w: pic.w, h: pic.h, xo: pic.xo, yo: pic.yo, player: it.colour, color: pic.c, depth: pic.d, has_depth: !noz, shadow },
+             );
+         }
+         // cargo items
+@@ -953,7 +959,7 @@ impl Renderer {
+                             continue;
+                         }
+                         let (si, di) = ((y * k.w + x) as usize, (dy * cw + dx) as usize);
+-                        if k.color[si] != 1 {
++                        if index(k.color[si]) != 1 {
+                             comp.c[di] = k.color[si];
+                         }
+                         if k.depth[si] != 1 {
+@@ -982,7 +988,7 @@ impl Renderer {
+                 let e = Pic2::new(0, 0, 0, 0, 1);
+                 this.kept.insert(
+                     cg.it.key.clone(),
+-                    Kept { w: 0, h: 0, xo: 0, yo: 0, color: e.c, depth: e.d, has_depth: true, shadow: None },
++                    Kept { w: 0, h: 0, xo: 0, yo: 0, player: cg.it.colour, color: e.c, depth: e.d, has_depth: true, shadow: None },
+                 );
+                 continue;
+             }
+@@ -1001,7 +1007,7 @@ impl Renderer {
+             for j in 0..if skip { 0 } else { cp.h } {
+                 for i in 0..cp.w {
+                     let si = (j * cp.w + i) as usize;
+-                    if cp.c[si] == 1 {
++                    if index(cp.c[si]) == 1 {
+                         continue;
+                     }
+                     let (dx, dy) = (i + ex, j + ey);
+@@ -1019,7 +1025,7 @@ impl Renderer {
+             // the cargo's picture becomes the kept picture of its key, drawn or not (Q5.2)
+             this.kept.insert(
+                 cg.it.key.clone(),
+-                Kept { w: cp.w, h: cp.h, xo: cp.xo, yo: cp.yo, color: cp.c, depth: cp.d, has_depth: true, shadow: None },
++                Kept { w: cp.w, h: cp.h, xo: cp.xo, yo: cp.yo, player: cg.it.colour, color: cp.c, depth: cp.d, has_depth: true, shadow: None },
+             );
+         }
+         // 6. the water
+@@ -1029,8 +1035,8 @@ impl Renderer {
+             for i in 0..comp.c.len() {
+                 if comp.d[i] <= level {
+                     if it.has('t') {
+-                        if comp.c[i] != 1 {
+-                            comp.c[i] = tint[comp.c[i] as usize];
++                        if index(comp.c[i]) != 1 {
++                            comp.c[i] = owned(tint[index(comp.c[i])], comp.c[i]);
+                         }
+                     } else {
+                         comp.c[i] = 1;
+@@ -1084,7 +1090,7 @@ impl Renderer {
+                         if self.tex_name(name).is_none() {
+                             (Some(209u8), None)
+                         } else {
+-                            match self.texture(name, it.colour, live) {
++                            match self.texture(name, it.colour, live, true) {
+                                 Some(p) => (None, Some(p)),
+                                 None => continue,
+                             }
+@@ -1195,7 +1201,7 @@ impl Renderer {
+                     if this.tex_name(name).is_none() {
+                         (Some(209u8), None)
+                     } else {
+-                        match this.texture(name, colour, true) {
++                        match this.texture(name, colour, true, kind == "debris") {
+                             Some(p) => (None, Some(p)),
+                             None => continue,
+                         }
+@@ -1219,7 +1225,7 @@ fn draw_screen_face(t: &mut Target, clip: &Clip, pts: &[(i32, i32)], flat: Optio
+     match (flat, tex) {
+         (Some(c), _) => {
+             let ev: Vec<EV> = pts.iter().map(|&(x, y)| EV { x, y, a: [0; 4] }).collect();
+-            fill_spans_x(&ev, if (0..=1 << 16).contains(&rows) { full } else { clip }, clip.l, clip.r, |x, y, _| t.set(x, y, c));
++            fill_spans_x(&ev, if (0..=1 << 16).contains(&rows) { full } else { clip }, clip.l, clip.r, |x, y, _| t.set(x, y, c as Px));
+         }
+         (None, Some(p)) => {
+             let ev: Vec<EV> = pts
+@@ -1238,7 +1244,7 @@ fn draw_screen_face(t: &mut Target, clip: &Clip, pts: &[(i32, i32)], flat: Optio
+             fill_spans_x(&ev, if (0..=1 << 16).contains(&rows) { full } else { clip }, clip.l, clip.r, |x, y, a| {
+                 let i = tex_index(p.w, a[2], a[3]);
+                 if i >= 0 {
+-                    if let Some(&b) = p.pix.get(i as usize) {
++                    if let Some(b) = p.get(i as usize) {
+                         t.set(x, y, b);
+                     }
+                 }
+@@ -1308,28 +1314,28 @@ fn edge_walk<F: FnMut(i32, i32, i32, i32, i32)>(v: &[EV], mut f: F) {
+ }
+ 
+ /// A plane drawn as a `sprite_blend` of key 1.
+-fn blit_plane_blend(t: &mut Target, clip: &Clip, blend: &[u8], c: &[u8], w: i32, h: i32, xo: i32, yo: i32, x: i32, y: i32) {
++fn blit_plane_blend(t: &mut Target, clip: &Clip, blend: &[u8], c: &[Px], w: i32, h: i32, xo: i32, yo: i32, x: i32, y: i32) {
+     let ox = x.wrapping_sub(xo);
+     let oy = y.wrapping_sub(yo);
+     for ty in clip.t.max(oy).max(0)..(clip.b.wrapping_add(1)).min(oy.wrapping_add(h)).min(t.h) {
+         for tx in clip.l.max(ox).max(0)..(clip.r.wrapping_add(1)).min(ox.wrapping_add(w)).min(t.w) {
+             let s = c[((ty - oy) * w + (tx - ox)) as usize];
+-            if s != 1 {
++            if index(s) != 1 {
+                 let di = (ty * t.w + tx) as usize;
+-                t.pix[di] = blend[s as usize * 256 + t.pix[di] as usize];
++                t.pix[di] = blended(blend, s, t.pix[di]);
+             }
+         }
+     }
+ }
+ 
+ /// A plane drawn as a `sprite` of key 1.
+-fn blit_plane_copy(t: &mut Target, clip: &Clip, c: &[u8], w: i32, h: i32, xo: i32, yo: i32, x: i32, y: i32) {
++fn blit_plane_copy(t: &mut Target, clip: &Clip, c: &[Px], w: i32, h: i32, xo: i32, yo: i32, x: i32, y: i32) {
+     let ox = x.wrapping_sub(xo);
+     let oy = y.wrapping_sub(yo);
+     for ty in clip.t.max(oy).max(0)..(clip.b.wrapping_add(1)).min(oy.wrapping_add(h)).min(t.h) {
+         for tx in clip.l.max(ox).max(0)..(clip.r.wrapping_add(1)).min(ox.wrapping_add(w)).min(t.w) {
+             let s = c[((ty - oy) * w + (tx - ox)) as usize];
+-            if s != 1 {
++            if index(s) != 1 {
+                 t.pix[(ty * t.w + tx) as usize] = s;
+             }
+         }
+diff --git a/host/src/raster.rs b/host/src/raster.rs
+index d4b6d5f..5784668 100644
+--- a/host/src/raster.rs
++++ b/host/src/raster.rs
+@@ -16,26 +16,49 @@ pub struct Clip {
+     pub b: i32, // inclusive
+ }
+ 
++/// A pixel of a target: its palette index, and in the high byte 1 + the player's colour it is in when that colour is replaced
++/// (`specs/host-display.md`, "Replaced player colours"), else 0. The index alone is what the display list's rules give.
++pub type Px = u16;
++
++#[inline]
++pub fn index(p: Px) -> usize {
++    (p & 255) as usize
++}
++#[inline]
++pub fn owner(p: Px) -> u8 {
++    (p >> 8) as u8
++}
++/// The index `v` in the player's colour that `p` is in.
++#[inline]
++pub fn owned(v: u8, p: Px) -> Px {
++    v as Px | p & 0xff00
++}
++/// The blend of `s` over `d`: in the player's colour of either, that of `s` first.
++#[inline]
++pub fn blended(blend: &[u8], s: Px, d: Px) -> Px {
++    owned(blend[index(s) * 256 + index(d)], if owner(s) != 0 { s } else { d })
++}
++
+ pub struct Target {
+     pub w: i32,
+     pub h: i32,
+-    pub pix: Vec<u8>,
++    pub pix: Vec<Px>,
+     /// Extent of the one `pixels` item that wrote the target from 0,0.
+     pub ext: Option<(i32, i32)>,
+ }
+ 
+ impl Target {
+     pub fn new(w: i32, h: i32) -> Target {
+-        Target { w, h, pix: vec![0u8; (w * h) as usize], ext: None }
++        Target { w, h, pix: vec![0; (w * h) as usize], ext: None }
+     }
+     #[inline]
+-    pub fn set(&mut self, x: i32, y: i32, c: u8) {
++    pub fn set(&mut self, x: i32, y: i32, c: Px) {
+         if x >= 0 && y >= 0 && x < self.w && y < self.h {
+             self.pix[(y * self.w + x) as usize] = c;
+         }
+     }
+     #[inline]
+-    pub fn get(&self, x: i32, y: i32) -> u8 {
++    pub fn get(&self, x: i32, y: i32) -> Px {
+         if x >= 0 && y >= 0 && x < self.w && y < self.h {
+             self.pix[(y * self.w + x) as usize]
+         } else {
+@@ -358,7 +381,9 @@ pub struct Kept {
+     pub h: i32,
+     pub xo: i32,
+     pub yo: i32,
+-    pub color: Vec<u8>,
++    /// The item's `colour`.
++    pub player: i32,
++    pub color: Vec<Px>,
+     pub depth: Vec<u8>,
+     /// The picture was made on the depth-plane path (a `cargo` picture always was).
+     pub has_depth: bool,
+@@ -370,7 +395,7 @@ pub struct Shadow {
+     pub h: i32,
+     pub xo: i32,
+     pub yo: i32,
+-    pub color: Vec<u8>,
++    pub color: Vec<Px>,
+ }
+ 
+ #[cfg(feature = "testhooks")]
+@@ -382,6 +407,13 @@ fn fake_seed() -> Option<u64> {
+     None
+ }
+ 
++/// The players' colours.
++pub const COLOURS: usize = 10;
++/// The file whose entries of ten frames are the players' textures, and the entry of it that is their logo.
++const LOGOS: (&str, &str) = ("textures/logos.gaf", "32xlogos");
++/// The other entries with a frame for each player's colour: the dots of the minimap.
++const DOTS: (&str, [&str; 2]) = ("anims/fx.gaf", ["radlogo", "nuclogo"]);
++
+ pub struct Renderer {
+     /// The size of the screen, and of a target that an item names first.
+     pub frame: (i32, i32),
+@@ -394,6 +426,10 @@ pub struct Renderer {
+     pub gaf_pics: HashMap<String, Option<Rc<Picture>>>,
+     /// `picture` by the name as the item gives it (a GAF frame's name: a name of a made picture is not kept here).
+     pub named_pics: NameMap<Option<Rc<Picture>>>,
++    /// By colour, whether it is replaced: its pictures then carry their owner.
++    replaced: [bool; COLOURS],
++    /// The pictures of the replaced colours, by file, entry and colour.
++    player_pics: HashMap<(String, usize, usize), Option<Rc<Picture>>>,
+     pub fonts: HashMap<String, Option<Rc<Font>>>,
+     pub maps: HashMap<String, Option<Rc<Tnt>>>,
+     pub models: HashMap<String, Option<Rc<Model>>>,
+@@ -490,6 +526,8 @@ impl Renderer {
+             gafs: HashMap::new(),
+             gaf_pics: HashMap::new(),
+             named_pics: NameMap::default(),
++            replaced: [false; COLOURS],
++            player_pics: HashMap::new(),
+             fonts: HashMap::new(),
+             maps: HashMap::new(),
+             models: HashMap::new(),
+@@ -536,7 +574,7 @@ impl Renderer {
+         let mut t = self.targets.remove(tname).unwrap_or_else(|| Target::new(self.frame.0, self.frame.1));
+         for y in y0.max(0)..y1.min(t.h) {
+             for x in x0.max(0)..x1.min(t.w) {
+-                let v = self.rnd();
++                let v = self.rnd() as Px;
+                 t.pix[(y * t.w + x) as usize] = v;
+             }
+         }
+@@ -572,6 +610,45 @@ impl Renderer {
+         r
+     }
+ 
++    /// Which colours are replaced from here on. The kept pictures of a colour that changes are made anew.
++    pub fn replace_colours(&mut self, replaced: [bool; COLOURS]) {
++        let was = std::mem::replace(&mut self.replaced, replaced);
++        if was != replaced {
++            self.kept.retain(|_, k| usize::try_from(k.player).ok().filter(|&c| c < COLOURS).is_none_or(|c| was[c] == replaced[c]));
++            self.named_pics.clear();
++        }
++    }
++
++    /// Frame `colour` of an entry of a frame a colour, as it is shown while that colour is replaced: None while it isn't, or
++    /// when the entry isn't one.
++    ///
++    /// Its shades are the first colour's, whichever the colour: the darkest colours' frames have too few. `keyed`: it is drawn as a
++    /// sprite, whose transparent cells stay so; a texture has none.
++    pub fn replaced_frame(&mut self, file: &str, entry: usize, colour: usize, keyed: bool) -> Option<Rc<Picture>> {
++        if !*self.replaced.get(colour)? {
++            return None;
++        }
++        let key = (file.to_string(), entry, colour);
++        if let Some(p) = self.player_pics.get(&key) {
++            return p.clone();
++        }
++        let p = self.gaf(file).filter(|g| g.entries[entry].frames.len() == COLOURS).and_then(|g| {
++            let frames: Vec<Picture> = (0..COLOURS).map(|c| g.frame(entry, c)).collect::<Option<_>>()?;
++            replaced_picture(&frames, colour, keyed)
++        });
++        self.player_pics.insert(key, p.clone().map(Rc::new));
++        p.map(Rc::new)
++    }
++
++    /// The palette index a player's logo of the first colour has most of: a replaced colour is shown as it is there.
++    pub fn logo_index(&mut self) -> Option<u8> {
++        let (file, entry) = LOGOS;
++        let p = self.gaf_frame(file, entry, 0, None)?;
++        let mut count = [0usize; 256];
++        p.pix.iter().for_each(|&v| count[v as usize] += 1);
++        (0..=255u8).max_by_key(|&i| (count[i as usize], std::cmp::Reverse(i))).filter(|_| !p.pix.is_empty())
++    }
++
+     /// The picture a name stands for (not a target picture).
+     pub fn picture(&mut self, raw: &str) -> Option<Rc<Picture>> {
+         if raw.starts_with('@') || raw.starts_with('?') {
+@@ -618,6 +695,14 @@ impl Renderer {
+         let entry = p3.pop().unwrap();
+         let file = name_str(&decode_name(file));
+         let entry = name_str(&decode_name(entry));
++        let texture = file.eq_ignore_ascii_case(LOGOS.0);
++        if texture || file.eq_ignore_ascii_case(DOTS.0) && DOTS.1.iter().any(|e| entry.eq_ignore_ascii_case(e)) {
++            let found = self.gaf(&file).and_then(|g| g.find(&entry));
++            if let Some(p) = found.and_then(|e| self.replaced_frame(&file, e, frame, !texture)) {
++                let (xo, yo) = offs.unwrap_or((p.xo, p.yo));
++                return Some(if (xo, yo) == (p.xo, p.yo) { p } else { Rc::new(Picture { xo, yo, ..(*p).clone() }) });
++            }
++        }
+         self.gaf_frame(&file, &entry, frame, offs)
+     }
+ 
+@@ -658,23 +743,56 @@ impl Renderer {
+     }
+ }
+ 
++/// The palette of the pixels a player's replaced colour owns: each entry of `pal` as the shade of `rgb` that is as bright beside it
++/// as the entry is beside entry `own`.
++pub fn player_palette(pal: &[u8], own: u8, rgb: [u8; 3]) -> Vec<u8> {
++    const WHITE: i32 = 3 * 255;
++    let sum = |e: &[u8]| e[..3].iter().map(|&v| v as i32).sum::<i32>();
++    let full = pal.chunks_exact(4).nth(own as usize).map_or(0, sum).clamp(1, WHITE - 1);
++    let shade = |v: i32, s: i32| if s <= full { (v * s + full / 2) / full } else { v + ((255 - v) * (s - full) + (WHITE - full) / 2) / (WHITE - full) };
++    pal.chunks_exact(4).take(256).flat_map(|e| rgb.map(|v| shade(v as i32, sum(e)) as u8).into_iter().chain([0])).collect()
++}
++
++/// Frame `colour` of the frames of an entry, by colour, with the cells that are in the player's colour owned by it and taken from
++/// the first frame. A cell that most frames have alike is the same for every player: an outline, or what is around a logo. Frames
++/// can differ in size (`32XGouraud` of the game has some a row higher): beyond its edge, a frame has the cells of the edge. None
++/// for frames that are empty or in layers.
++fn replaced_picture(frames: &[Picture], colour: usize, keyed: bool) -> Option<Picture> {
++    let first = frames.first()?;
++    if frames.iter().any(|f| f.pix.is_empty() || !f.layers.is_empty()) {
++        return None;
++    }
++    let mut p = frames.get(colour)?.clone();
++    p.owners = vec![0; p.pix.len()];
++    for i in 0..p.pix.len() {
++        let (x, y) = (i as i32 % p.w, i as i32 / p.w);
++        let at = |f: &Picture| (y.min(f.h - 1) * f.w + x.min(f.w - 1)) as usize;
++        let j = at(first);
++        let alike = frames.iter().filter(|f| f.pix[at(f)] == first.pix[j]).count();
++        if 2 * alike <= frames.len() && (!keyed || first.present(j) && p.present(i)) {
++            (p.pix[i], p.owners[i]) = (first.pix[j], colour as u8 + 1);
++        }
++    }
++    Some(p)
++}
++
+ // ---------------------------------------------------------------- picture drawing
+ 
+ /// Draw a one-piece picture: for each present cell inside the clip, `f(dst, src)`.
+-pub fn draw_cells<F: FnMut(&mut u8, u8)>(t: &mut Target, c: &Clip, p: &Picture, x: i32, y: i32, mut f: F) {
++pub fn draw_cells<F: FnMut(&mut Px, Px)>(t: &mut Target, c: &Clip, p: &Picture, x: i32, y: i32, mut f: F) {
+     let tr = p.transparent;
+     let rows = cell_rows(t, c, p, x, y, |dst, src, mask| match mask {
+         Some(mask) => {
+             for ((d, &s), &m) in dst.iter_mut().zip(src).zip(mask) {
+                 if m != 0 {
+-                    f(d, s);
++                    f(d, s as Px);
+                 }
+             }
+         }
+         None => {
+             for (d, &s) in dst.iter_mut().zip(src) {
+                 if s != tr {
+-                    f(d, s);
++                    f(d, s as Px);
+                 }
+             }
+         }
+@@ -686,7 +804,7 @@ pub fn draw_cells<F: FnMut(&mut u8, u8)>(t: &mut Target, c: &Clip, p: &Picture,
+                 let px = (tx - ox) as usize;
+                 let i = py * p.w as usize + px;
+                 if p.present(i) {
+-                    f(&mut t.pix[(ty * t.w + tx) as usize], p.pix[i]);
++                    f(&mut t.pix[(ty * t.w + tx) as usize], p.px(i));
+                 }
+             }
+         }
+@@ -699,12 +817,12 @@ pub fn copy_cells(t: &mut Target, c: &Clip, p: &Picture, x: i32, y: i32) {
+     let rows = cell_rows(t, c, p, x, y, |dst, src, mask| match mask {
+         Some(mask) => {
+             for ((d, &s), &m) in dst.iter_mut().zip(src).zip(mask) {
+-                *d = if m != 0 { s } else { *d };
++                *d = if m != 0 { s as Px } else { *d };
+             }
+         }
+         None => {
+             for (d, &s) in dst.iter_mut().zip(src) {
+-                *d = if s != tr { s } else { *d };
++                *d = if s != tr { s as Px } else { *d };
+             }
+         }
+     });
+@@ -714,9 +832,9 @@ pub fn copy_cells(t: &mut Target, c: &Clip, p: &Picture, x: i32, y: i32) {
+ }
+ 
+ /// The rows of a picture inside the clip, each as `row(target cells, picture cells, present mask of a compressed picture)`.
+-/// A picture or target that holds fewer cells than its size is not drawn: its bounds are given back (x0, x1, y0, y1, and the
++/// A picture or target that holds fewer cells than its size, and a picture with owners, is not drawn: its bounds are given back (x0, x1, y0, y1, and the
+ /// picture's origin on the target) for a drawing a cell at a time.
+-fn cell_rows<F: FnMut(&mut [u8], &[u8], Option<&[u8]>)>(t: &mut Target, c: &Clip, p: &Picture, x: i32, y: i32, mut row: F) -> Option<(i32, i32, i32, i32, i32, i32)> {
++fn cell_rows<F: FnMut(&mut [Px], &[u8], Option<&[u8]>)>(t: &mut Target, c: &Clip, p: &Picture, x: i32, y: i32, mut row: F) -> Option<(i32, i32, i32, i32, i32, i32)> {
+     let ox = x.wrapping_sub(p.xo);
+     let oy = y.wrapping_sub(p.yo);
+     let x0 = c.l.max(ox).max(0);
+@@ -727,7 +845,7 @@ fn cell_rows<F: FnMut(&mut [u8], &[u8], Option<&[u8]>)>(t: &mut Target, c: &Clip
+         return None;
+     }
+     let cells = p.w as i64 * p.h as i64;
+-    let whole = (p.pix.len() as i64) >= cells && (p.compressed == 0 || p.mask.len() as i64 >= cells) && t.pix.len() as i64 >= t.w as i64 * t.h as i64;
++    let whole = p.owners.is_empty() && (p.pix.len() as i64) >= cells && (p.compressed == 0 || p.mask.len() as i64 >= cells) && t.pix.len() as i64 >= t.w as i64 * t.h as i64;
+     if !whole {
+         return Some((x0, x1, y0, y1, ox, oy));
+     }
+@@ -740,3 +858,57 @@ fn cell_rows<F: FnMut(&mut [u8], &[u8], Option<&[u8]>)>(t: &mut Target, c: &Clip
+     }
+     None
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_replaced_colour_owns_what_differs_between_the_players() {
++        // an outline, one shade a colour, and an outline that only the last colour has otherwise
++        let frames: Vec<Picture> = (0..10u8).map(|c| Picture { w: 3, h: 1, transparent: 9, pix: vec![50, 100 + c, if c == 9 { 61 } else { 60 }], ..Default::default() }).collect();
++        let p = replaced_picture(&frames, 9, true).unwrap();
++        assert_eq!((p.pix, p.owners), (vec![50, 100, 61], vec![0, 10, 0]));
++        // the first colour's shade is the transparent index: a texture has it all the same
++        let key: Vec<Picture> = frames.iter().map(|f| Picture { transparent: 100, ..f.clone() }).collect();
++        let owners = |keyed| replaced_picture(&key, 3, keyed).unwrap().owners;
++        assert_eq!((owners(true), owners(false)), (vec![0, 0, 0], vec![0, 4, 0]));
++        let mut odd = frames;
++        // a frame that is a row higher than the others is replaced too, and the others beside it
++        odd[3].h = 2;
++        odd[3].pix.extend([50, 103, 60]);
++        let p = replaced_picture(&odd, 3, true).unwrap();
++        assert_eq!((p.pix, p.owners), (vec![50, 100, 60, 50, 100, 60], vec![0, 4, 0, 0, 4, 0]));
++        assert_eq!(replaced_picture(&odd, 0, true).unwrap().owners, [0, 1, 0]);
++        odd[5].pix.clear();
++        assert!(replaced_picture(&odd, 0, true).is_none());
++    }
++
++    #[test]
++    fn the_index_is_the_same_with_an_owner_and_without() {
++        let blend: Vec<u8> = (0..65536).map(|i| (i * 7 % 251) as u8).collect();
++        let red = 3 << 8;
++        assert_eq!(blended(&blend, 20 | red, 40), blend[20 * 256 + 40] as Px | red);
++        assert_eq!(blended(&blend, 20, 40 | red), blend[20 * 256 + 40] as Px | red);
++        assert_eq!(blended(&blend, 20, 40), blend[20 * 256 + 40] as Px);
++    }
++
++    #[test]
++    fn a_player_palette_has_the_colour_itself_at_the_logos_index() {
++        let pal: Vec<u8> = [[0, 0, 0], [20, 30, 50], [40, 60, 100], [255, 255, 255]].iter().flat_map(|c| [c[0], c[1], c[2], 0]).collect();
++        let p = player_palette(&pal, 2, [212, 255, 30]);
++        assert_eq!(p, [0, 0, 0, 0, 106, 128, 15, 0, 212, 255, 30, 0, 255, 255, 255, 0]);
++        // a logo of black, or of white, has no shades to go by
++        for own in [0, 3] {
++            assert_eq!(player_palette(&pal, own, [10, 20, 30]).len(), pal.len());
++        }
++    }
++
++    #[test]
++    fn a_picture_with_owners_is_drawn_with_them() {
++        let p = Picture::of_pixels(2, 1, &[5, 6 | 2 << 8]);
++        let mut t = Target::new(2, 1);
++        copy_cells(&mut t, &Clip { l: 0, t: 0, r: 1, b: 0 }, &Picture { transparent: 5, ..p }, 0, 0);
++        assert_eq!(t.pix, [0, 6 | 2 << 8]);
++    }
++}
+diff --git a/host/src/run.rs b/host/src/run.rs
+index fe7fcee..b69c6de 100644
+--- a/host/src/run.rs
++++ b/host/src/run.rs
+@@ -94,6 +94,7 @@ fn advance_inner<'a>(run: &mut Run, lines: &[&'a str], tick: Option<i32>) -> Opt
+                         compressed: 0,
+                         blend: 0,
+                         pix,
++                        owners: Vec::new(),
+                         mask: Vec::new(),
+                         layers: Vec::new(),
+                     };
+@@ -153,7 +154,7 @@ fn picture_dims(name: &str) -> Option<(i32, i32)> {
+ }
+ 
+ pub fn pixels_of(r: &Renderer) -> Vec<u8> {
+-    r.targets["screen"].pix.clone()
++    r.targets["screen"].pix.iter().map(|&p| p as u8).collect()
+ }
+ 
+ pub fn frame_file(r: &Renderer, tick: i32) -> Vec<u8> {
+diff --git a/mods/megamap/icons.lua b/mods/megamap/icons.lua
+index cc6413c..b9f227a 100644
+--- a/mods/megamap/icons.lua
++++ b/mods/megamap/icons.lua
+@@ -209,6 +209,25 @@ function icons.drawHover(kind, owner, selected, x, y)
+   return hovered.image ~= nil
+ end
+ 
++-- Whether a player's colour has changed since the icons were made; those are then given up, to be made anew.
++function icons.recoloured()
++  local changed = false
++  for owner, c in pairs(colours) do changed = changed or Draw.color(owner) ~= c end
++  if not changed then return false end
++  if hovered.image and hovered.image ~= hovered.picture.image then Image.free(hovered.image) end
++  for _, picture in pairs(bases) do
++    if picture then
++      for _, g in pairs(picture.tints) do
++        if g.image and g.image ~= picture.image then Image.free(g.image) end
++      end
++      picture.tints = {}
++    end
++  end
++  for _, info in pairs(types) do info.plain, info.chosen = {}, {} end
++  groups, dots, colours, hovered, contacts = {}, {}, {}, {}, nil
++  return true
++end
++
+ function icons.clear()
+   for i = 1, #groups do groups[i].n = 0 end
+ end
+diff --git a/mods/megamap/mod.json b/mods/megamap/mod.json
+index b830fed..f6fff2d 100644
+--- a/mods/megamap/mod.json
++++ b/mods/megamap/mod.json
+@@ -5,8 +5,8 @@
+   "requires": {"client_lua": 1},
+   "parts": [
+     {"kind": "lua", "digest": "96f956a19251d261e4c24f18a0255f0ca8c1c760f8c900e411e00396a9bb76ef", "name": "fit.lua", "synced": false},
+-    {"kind": "lua", "digest": "e1dd3819c0e0ed47f0a30e754b73a8cc897a5de2eb71639cf50ddbbd54f3890b", "name": "icons.lua", "synced": false},
+-    {"kind": "lua", "digest": "f6002462023b3c7d922b818b531ef9c7d7b1a20861a220881c4f15b89830a674", "name": "picture.lua", "synced": false},
++    {"kind": "lua", "digest": "9f4bb2ab94fb24db0a0160b2340668376443d9bddf08484ea331543ac2082283", "name": "icons.lua", "synced": false},
++    {"kind": "lua", "digest": "f3452420119482ce283178483d24711fb455d52e6a4caced150e9713b4b55a58", "name": "picture.lua", "synced": false},
+     {"kind": "lua", "digest": "5716bd680bd3354692737b364f2572f0418573ec7bfac0c67124cedaee29f44f", "name": "main.lua", "synced": false}
+   ],
+   "settings": [
+diff --git a/mods/megamap/picture.lua b/mods/megamap/picture.lua
+index 1f3b502..7d1e968 100644
+--- a/mods/megamap/picture.lua
++++ b/mods/megamap/picture.lua
+@@ -92,11 +92,12 @@ function picture.forget()
+   readAt, shotsAt, featuresAt = nil, nil, nil
+ end
+ 
+--- Reads the units when the tick or the selection has changed since the last read.
++-- Reads the units when the tick, the selection or a player's colour has changed since the last read.
+ function picture.read()
+   local tick, now = Client.tick(), UI.selection()
+   local same = sameList(now, selection)
+-  if same and tick == readAt then return end
++  local recoloured = icons.recoloured()
++  if same and tick == readAt and not recoloured then return end
+   if not same then
+     selection, chosen = now, {}
+     for i = 1, #now do chosen[now[i]] = true end
+diff --git a/mods/player-colors/README.md b/mods/player-colors/README.md
+new file mode 100644
+index 0000000..32c9643
+--- /dev/null
++++ b/mods/player-colors/README.md
+@@ -0,0 +1,34 @@
++# Player colours
++
++A client mod (`specs/client-lua.md`, section 4.12) that shows players in colours the game doesn't have.
++
++The settings are in the mod menu, F10, and change while you play:
++
++| Setting | What it does | Default |
++| --- | --- | --- |
++| `player1` to `player10` | the colour of the player in that slot: `game` for its own, one of the names below, or `custom` | `game` |
++| `custom_red`, `custom_green`, `custom_blue` | the colour that `custom` stands for, 0 to 255 each | 255 |
++
++| Name | Colour | Name | Colour |
++| --- | --- | --- | --- |
++| `volt` | #D4FF1E | `cyan` | #00DCFF |
++| `orange` | #FF8000 | `brown` | #8B4513 |
++| `pink` | #FF69B4 | `olive` | #808000 |
++| `teal` | #00C8B4 | `lavender` | #C8AAFF |
++| `lime` | #AAFF00 | `peach` | #FFBE96 |
++| `magenta` | #DC00C8 | `crimson` | #960028 |
++| | | `pine` | #005A46 |
++
++Only your own screen changes: the other players see the colours they have set, and the match is the same.
++
++To play it, put it in a mod store and name the digest D that the tool prints in `--mod-store STORE --client-mod D`:
++
++    python3 -I tools/mod_store.py STORE mods/player-colors
++
++A setting is given as `--client-setting D:player1=volt`. After a change to the script, run the tool
++with `--fix` before STORE, which corrects the digest in `mod.json`.
++
++## Colours that every player sees
++
++A mod of the set can do the same for everyone: give its settings the scope `synced`, and keep the script unsynced. Every
++machine then runs the script with the same values. The one function it needs is `Draw.playerColor(player, red, green, blue)`.
+diff --git a/mods/player-colors/main.lua b/mods/player-colors/main.lua
+new file mode 100644
+index 0000000..9d1c0f1
+--- /dev/null
++++ b/mods/player-colors/main.lua
+@@ -0,0 +1,16 @@
++-- Red, green and blue, by the choices of mod.json after "game".
++local COLORS = {
++  {212, 255, 30}, {255, 128, 0}, {255, 105, 180}, {0, 200, 180}, {170, 255, 0}, {220, 0, 200}, {0, 220, 255},
++  {139, 69, 19}, {128, 128, 0}, {200, 170, 255}, {255, 190, 150}, {150, 0, 40}, {0, 90, 70},
++}
++-- The players' settings come first, by slot, then the custom colour's.
++local PLAYERS = 10
++local CUSTOM = {Client.setting(PLAYERS + 1), Client.setting(PLAYERS + 2), Client.setting(PLAYERS + 3)}
++
++for player = 0, PLAYERS - 1 do
++  local choice = Client.setting(player + 1)
++  -- The game's own colour is the first choice, and the custom one the last.
++  if choice > 0 then
++    Draw.playerColor(player, table.unpack(COLORS[choice] or CUSTOM))
++  end
++end
+diff --git a/mods/player-colors/mod.json b/mods/player-colors/mod.json
+new file mode 100644
+index 0000000..eddc7e1
+--- /dev/null
++++ b/mods/player-colors/mod.json
+@@ -0,0 +1,24 @@
++{
++  "format": 1,
++  "name": "Player colours",
++  "version": "0.1",
++  "requires": {"client_lua": 1},
++  "parts": [
++    {"kind": "lua", "digest": "958d05cad237785331cc45bdc0ac93fc2956b2d07cb32f303fcaa58f774cb9d8", "name": "main.lua", "synced": false}
++  ],
++  "settings": [
++    {"name": "player1", "type": "choice", "scope": "client", "choices": ["game", "volt", "orange", "pink", "teal", "lime", "magenta", "cyan", "brown", "olive", "lavender", "peach", "crimson", "pine", "custom"], "default": "game"},
++    {"name": "player2", "type": "choice", "scope": "client", "choices": ["game", "volt", "orange", "pink", "teal", "lime", "magenta", "cyan", "brown", "olive", "lavender", "peach", "crimson", "pine", "custom"], "default": "game"},
++    {"name": "player3", "type": "choice", "scope": "client", "choices": ["game", "volt", "orange", "pink", "teal", "lime", "magenta", "cyan", "brown", "olive", "lavender", "peach", "crimson", "pine", "custom"], "default": "game"},
++    {"name": "player4", "type": "choice", "scope": "client", "choices": ["game", "volt", "orange", "pink", "teal", "lime", "magenta", "cyan", "brown", "olive", "lavender", "peach", "crimson", "pine", "custom"], "default": "game"},
++    {"name": "player5", "type": "choice", "scope": "client", "choices": ["game", "volt", "orange", "pink", "teal", "lime", "magenta", "cyan", "brown", "olive", "lavender", "peach", "crimson", "pine", "custom"], "default": "game"},
++    {"name": "player6", "type": "choice", "scope": "client", "choices": ["game", "volt", "orange", "pink", "teal", "lime", "magenta", "cyan", "brown", "olive", "lavender", "peach", "crimson", "pine", "custom"], "default": "game"},
++    {"name": "player7", "type": "choice", "scope": "client", "choices": ["game", "volt", "orange", "pink", "teal", "lime", "magenta", "cyan", "brown", "olive", "lavender", "peach", "crimson", "pine", "custom"], "default": "game"},
++    {"name": "player8", "type": "choice", "scope": "client", "choices": ["game", "volt", "orange", "pink", "teal", "lime", "magenta", "cyan", "brown", "olive", "lavender", "peach", "crimson", "pine", "custom"], "default": "game"},
++    {"name": "player9", "type": "choice", "scope": "client", "choices": ["game", "volt", "orange", "pink", "teal", "lime", "magenta", "cyan", "brown", "olive", "lavender", "peach", "crimson", "pine", "custom"], "default": "game"},
++    {"name": "player10", "type": "choice", "scope": "client", "choices": ["game", "volt", "orange", "pink", "teal", "lime", "magenta", "cyan", "brown", "olive", "lavender", "peach", "crimson", "pine", "custom"], "default": "game"},
++    {"name": "custom_red", "type": "int", "scope": "client", "min": 0, "max": 255, "default": 255},
++    {"name": "custom_green", "type": "int", "scope": "client", "min": 0, "max": 255, "default": 255},
++    {"name": "custom_blue", "type": "int", "scope": "client", "min": 0, "max": 255, "default": 255}
++  ]
++}
+diff --git a/playtest/src/draw.rs b/playtest/src/draw.rs
+index a07de89..5b8c669 100644
+--- a/playtest/src/draw.rs
++++ b/playtest/src/draw.rs
+@@ -1,37 +1,53 @@
+ //! Draws a frame's operations with the gate host's rasteriser.
+ use btm_raster::formats::Picture;
+-use btm_raster::raster::{Renderer, Target};
++use btm_raster::raster::{index, owner, player_palette, Px, Renderer, Target, COLOURS};
+ use btm_raster::run::make_renderer;
+ use engine_core::play::present::display::LiveOp;
+ use engine_core::play::session::live::Packet;
+-use host_window::display::Under;
++use host_window::display::{Players, Under};
+ use std::panic::{catch_unwind, AssertUnwindSafe};
+ use std::rc::Rc;
+ 
+ /// A scaled battle view of the frame last drawn (`specs/client-lua.md`, section 4.14).
+ pub struct View {
+     size: (u32, u32),
+-    pix: Vec<u8>,
++    pix: Vec<Px>,
+     /// Where the frame shows it: x, y, width and height.
+     rect: (u32, u32, u32, u32),
+     /// The frame's pixels there as the view alone made them.
+-    alone: Vec<u8>,
++    alone: Vec<Px>,
+ }
+ 
+ impl View {
+-    /// The view for the window, which shows it at the screen's own resolution where nothing is drawn over it in `pix`.
+-    pub fn under(self, pix: &[u8], (w, _): (u32, u32)) -> Under {
++    /// The view for the window and its pixels' owners. The window shows it at the screen's own resolution where nothing is drawn over it in `pix`.
++    pub fn under(self, pix: &[Px], (w, _): (u32, u32), owned: bool) -> (Under, Vec<u8>) {
+         let (x, y, rw, _) = self.rect;
+         let rows = pix.chunks_exact(w as usize).skip(y as usize).map(|r| &r[x as usize..(x + rw) as usize]);
+         let clear = self.alone.chunks_exact(rw as usize).zip(rows).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a == b) as u8)).collect();
+-        Under { size: self.size, pixels: self.pix, rect: self.rect, clear }
++        let owners = if owned { owners(&self.pix) } else { Vec::new() };
++        (Under { size: self.size, pixels: indices(&self.pix), rect: self.rect, clear }, owners)
+     }
+ }
+ 
++pub fn indices(pix: &[Px]) -> Vec<u8> {
++    pix.iter().map(|&p| p as u8).collect()
++}
++
++fn owners(pix: &[Px]) -> Vec<u8> {
++    pix.iter().map(|&p| owner(p)).collect()
++}
++
++/// What the window needs of a frame drawn with replaced player colours. `under`: the owners of the picture under it.
++pub fn players(palettes: Vec<u8>, pix: &[Px], under: Vec<u8>) -> Players {
++    Players { owners: owners(pix), under, palettes }
++}
++
+ pub struct Drawer {
+     pub r: Renderer,
+     pub view: Option<View>,
+     pub palette: Vec<u8>,
++    /// The colours that replace the players', by colour.
++    colours: [Option<[u8; 3]>; COLOURS],
+     /// The match's map file: a campaign's `terrain` items carry the settings' map name instead.
+     map: String,
+ }
+@@ -40,7 +56,7 @@ impl Drawer {
+     pub fn new(game: &str) -> Option<Drawer> {
+         let r = make_renderer(game)?;
+         let palette = r.tab.pal.to_vec();
+-        Some(Drawer { r, view: None, palette, map: String::new() })
++        Some(Drawer { r, view: None, palette, colours: [None; COLOURS], map: String::new() })
+     }
+ 
+     /// The size of the frame last drawn.
+@@ -55,7 +71,24 @@ impl Drawer {
+         }
+     }
+ 
+-    pub fn draw(&mut self, p: &mut Packet) -> Vec<u8> {
++    /// The palettes of the replaced player colours, one after the other by colour; empty when none is replaced.
++    pub fn player_palettes(&mut self) -> Vec<u8> {
++        if self.colours.iter().all(Option::is_none) {
++            return Vec::new();
++        }
++        let own = self.r.logo_index().unwrap_or(0);
++        self.colours.iter().flat_map(|c| c.map_or_else(|| self.palette.clone(), |rgb| player_palette(&self.palette, own, rgb))).collect()
++    }
++
++    /// The red, green and blue of each pixel of a frame.
++    pub fn rgb(&mut self, pix: &[Px]) -> Vec<u8> {
++        let palettes = [self.palette.clone(), self.player_palettes()].concat();
++        pix.iter().flat_map(|&p| palettes[(owner(p) as usize * 256 + index(p)) * 4..][..3].to_vec()).collect()
++    }
++
++    pub fn draw(&mut self, p: &mut Packet) -> Vec<Px> {
++        self.colours = p.player_colors;
++        self.r.replace_colours(self.colours.map(|c| c.is_some()));
+         if let Some(m) = &p.map {
+             self.map = m.replace('%', "%25").replace(' ', "%20");
+         }
+@@ -93,7 +126,7 @@ impl Drawer {
+                             pix.push(t.get(x, y));
+                         }
+                     }
+-                    self.keep(keys, Picture { w: x1 - x0 + 1, h: y1 - y0 + 1, pix, ..Default::default() })
++                    self.keep(keys, Picture::of_pixels(x1 - x0 + 1, y1 - y0 + 1, &pix))
+                 }
+             }
+         }
+@@ -140,7 +173,7 @@ impl Drawer {
+         let file = target.replace("%20", " ").replace("%25", "%").replace('\\', "/");
+         let t = match self.r.vfs.read(&file).and_then(|d| files::pcx::Pcx::parse(&d).ok()) {
+             Some(p) if p.pixels.len() == p.width as usize * p.height as usize => {
+-                Target { w: p.width as i32, h: p.height as i32, pix: p.pixels, ext: None }
++                Target { w: p.width as i32, h: p.height as i32, pix: p.pixels.iter().map(|&v| v as Px).collect(), ext: None }
+             }
+             // Asked for once: a picture that cannot be read stays blank.
+             _ => Target::new(640, 480),
+diff --git a/playtest/src/fps.rs b/playtest/src/fps.rs
+index 5a00ec8..d94658b 100644
+--- a/playtest/src/fps.rs
++++ b/playtest/src/fps.rs
+@@ -4,6 +4,7 @@
+ //! The frames shown a second are capped at 30 by the game's pacing, so the time each frame's work takes is shown too, without
+ //! the wait: the game's (its ticks and the modules' frame) and the drawing's (rasterising and presenting). They run on
+ //! threads of their own, so a frame is dropped only when one of them passes the 33 ms of a frame.
++use btm_raster::raster::Px;
+ use std::collections::VecDeque;
+ use std::time::{Duration, Instant};
+ 
+@@ -147,7 +148,7 @@ impl Fps {
+ 
+     /// Draws the text at the frame's top right, on a dark box, in whole steps of the 8 by 8 font as the frame is larger than
+     /// 640x480, so that it reads the same at any match size.
+-    pub fn draw(&self, pix: &mut [u8], (w, h): (u32, u32), palette: &[u8]) {
++    pub fn draw(&self, pix: &mut [Px], (w, h): (u32, u32), palette: &[u8]) {
+         if !self.shown {
+             return;
+         }
+@@ -164,7 +165,7 @@ impl Fps {
+         let shade = |i: u8| &palette[i as usize * 4..i as usize * 4 + 3];
+         let ink = |l: Level| nearest(palette, l.rgb(), |e| contrast(e, shade(back)) >= CONTRAST);
+         for y in 0..bh {
+-            pix[y * w + x0..y * w + w].fill(back);
++            pix[y * w + x0..y * w + w].fill(back as Px);
+         }
+         for (l, (line, level)) in lines.iter().enumerate() {
+             let ink = ink(*level);
+@@ -173,7 +174,7 @@ impl Fps {
+                     for col in (0..8).filter(|c| bits >> c & 1 == 1) {
+                         let (gx, gy) = (x0 + pad + (n * 8 + col) * s, pad + l * step + row * s);
+                         for y in gy..gy + s {
+-                            pix[y * w + gx..y * w + gx + s].fill(ink);
++                            pix[y * w + gx..y * w + gx + s].fill(ink as Px);
+                         }
+                     }
+                 }
+@@ -294,7 +295,7 @@ mod tests {
+     #[test]
+     fn it_draws_only_in_its_box_at_the_top_right_and_only_when_shown() {
+         let (w, h) = (640usize, 480usize);
+-        let mut pix = vec![1u8; w * h];
++        let mut pix = vec![1; w * h];
+         let mut f = Fps::new(false);
+         f.draw(&mut pix, (w as u32, h as u32), &palette());
+         assert!(pix.iter().all(|&c| c == 1));
+@@ -317,7 +318,7 @@ mod tests {
+     #[test]
+     fn a_larger_frame_draws_it_in_whole_steps() {
+         let (w, h) = (1920usize, 1080usize);
+-        let mut pix = vec![1u8; w * h];
++        let mut pix = vec![1; w * h];
+         let f = Fps::new(true);
+         f.draw(&mut pix, (w as u32, h as u32), &palette());
+         let (bw, bh) = (23 * 8 * 2 + 8, (3 * 9 - 1) * 2 + 8);
+diff --git a/playtest/src/main.rs b/playtest/src/main.rs
+index e081fac..3db659d 100644
+--- a/playtest/src/main.rs
++++ b/playtest/src/main.rs
+@@ -587,14 +587,13 @@ fn read_script(path: &str) -> Result<Vec<(u32, String)>, String> {
+         .collect()
+ }
+ 
+-fn shot(dir: &str, frame: u32, (w, h): (u32, u32), pix: &[u8], pal: &[u8]) -> Result<(), String> {
++fn shot(dir: &str, frame: u32, (w, h): (u32, u32), rgb: &[u8]) -> Result<(), String> {
+     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+     let f = std::fs::File::create(format!("{dir}/frame-{frame:05}.png")).map_err(|e| e.to_string())?;
+     let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+     e.set_color(png::ColorType::Rgb);
+     e.set_depth(png::BitDepth::Eight);
+-    let rgb: Vec<u8> = pix.iter().flat_map(|&i| pal[i as usize * 4..i as usize * 4 + 3].to_vec()).collect();
+-    e.write_header().and_then(|mut w| w.write_image_data(&rgb)).map_err(|e| e.to_string())
++    e.write_header().and_then(|mut w| w.write_image_data(rgb)).map_err(|e| e.to_string())
+ }
+ 
+ fn headless(a: &Args, rx: Receiver<(live::Packet, CursorAt, Duration)>, script: &[(u32, String)]) -> Result<(), String> {
+@@ -613,7 +612,7 @@ fn headless(a: &Args, rx: Receiver<(live::Packet, CursorAt, Duration)>, script:
+         }
+         if script.iter().any(|(f, t)| *f == n && t == "shot") {
+             println!("shot of frame {n}, tick {}", p.tick);
+-            shot(&a.shots, n, d.size(), &pix, &d.palette)?;
++            shot(&a.shots, n, d.size(), &d.rgb(&pix))?;
+         }
+         if n >= a.frames {
+             break;
+@@ -702,9 +701,11 @@ fn open_window(a: &Args) -> Result<(u32, u32), String> {
+ 
+ /// A frame ready to be shown.
+ struct Drawn {
+-    pix: Vec<u8>,
++    pix: Vec<btm_raster::raster::Px>,
+     view: Option<draw::View>,
+     palette: Vec<u8>,
++    /// `Drawer::player_palettes`
++    player_palettes: Vec<u8>,
+     size: (u32, u32),
+     cursor: Vec<(i32, i32, u8)>,
+     cursor_at: CursorAt,
+@@ -724,7 +725,7 @@ fn draw_frames(game: &str, rx: Receiver<(live::Packet, CursorAt, Duration)>, tx:
+         let pix = d.draw(&mut p);
+         let picture = p.cursor.split(' ').nth(1).unwrap_or("-");
+         let cursor = host_window::cursor::cursor_sprite(&mut d.r, &mut counts, picture, now_ms());
+-        let drawn = Drawn { pix, view: d.view.take(), palette: d.palette.clone(), size: d.size(), cursor, cursor_at, sounds: p.sounds, map: p.map, game: work, draw: t.elapsed() };
++        let drawn = Drawn { pix, view: d.view.take(), palette: d.palette.clone(), player_palettes: d.player_palettes(), size: d.size(), cursor, cursor_at, sounds: p.sounds, map: p.map, game: work, draw: t.elapsed() };
+         if tx.send(drawn).is_err() {
+             break;
+         }
+@@ -784,8 +785,9 @@ fn windowed(a: &Args, rx: Receiver<(live::Packet, CursorAt, Duration)>, link: &L
+         // The counter shows the readings before this frame: presenting it is part of what it counts.
+         fps.draw(&mut f.pix, f.size, &f.palette);
+         let t = Instant::now();
+-        let under = f.view.take().map(|v| v.under(&f.pix, f.size));
+-        host_window::listplayer::present_over(&f.pix, &f.palette, f.cursor, f.cursor_at, under);
++        let (under, owners) = f.view.take().map(|v| v.under(&f.pix, f.size, !f.player_palettes.is_empty())).unzip();
++        let players = (!f.player_palettes.is_empty()).then(|| draw::players(f.player_palettes, &f.pix, owners.unwrap_or_default()));
++        host_window::listplayer::present_over(&draw::indices(&f.pix), &f.palette, f.cursor, f.cursor_at, under, players);
+         fps.frame(Instant::now(), f.game, f.draw + t.elapsed());
+         lock(&audio().mixer).frame_drawn(now_ms());
+     }
+diff --git a/specs/client-lua.md b/specs/client-lua.md
+index 5f875a7..2ca4ae1 100644
+--- a/specs/client-lua.md
++++ b/specs/client-lua.md
+@@ -371,7 +371,8 @@ outside. A radius is at most 32767, a dot's size 1024, and a text 1024 bytes.
+ | `Draw.dots(xs, ys, colors, size)` | a filled square of *size* pixels, centred, for each entry of the lists |
+ | `Draw.image(image, x, y)`, `Draw.images(image, xs, ys)` | an image with its top left corner there; the same image at many places |
+ | `Draw.site(type, cx, cz, color)` | the outline of the type's footprint at that cell, on the pixels of the game's own placement box: at the height `ClientTest` gives the site, which is the lowest ground under the building, or the water's for one that floats; while the view is covered, its place in the covering mod's map rectangle, or nothing when that mod gave none |
+-| `Draw.color(player)` | not a drawing: the palette index of a player's colour |
++| `Draw.color(player)` | not a drawing: the palette index of a player's colour; of one that `Draw.playerColor` replaced, the index nearest to the new colour |
++| `Draw.playerColor(player, red, green, blue)`, `Draw.playerColor(player)` | not a drawing, and it can be called at any time: shows the player in that colour, each part an integer from 0 to 255; without one, gives up the mod's own (section 4.15) |
+ | `Draw.nano(colors)` | not a drawing, and it can be called at any time: the nano particles' colours from the next frame on, a list of at most 7. A particle of colour 161 + *i* (`specs/presentation-battle.md`, 4.D.4.5) takes entry *i* of them, counted from 0 and round again. The list given last wins; an empty list, or `nil`, gives up the mod's own, and so does the mod's being dropped or started anew (section 4.10), and then the last of the other mods' lists is used |
+ 
+ **Images.** Each function gives a handle, or `nil` when the file isn't there or isn't what it should be. They can be called
+@@ -473,7 +474,7 @@ doesn't pause the match.
+   after it, round from the last to the first.
+ - **A mod that traps** 8 times in a match isn't started again in it.
+ - **What a change does.** The mod's scripts end, and those that are used now start anew in the same frame, in a new state, with their
+-  images, covering, nano colours and count of errors gone. Nothing of a script's state is kept. The other mods run on. Several changes of a mod in one
++  images, covering, nano colours, player colours and count of errors gone. Nothing of a script's state is kept. The other mods run on. Several changes of a mod in one
+   frame start it once.
+ - **Data parts** are read as the match was loaded. So a setting that is the `when` of a `data` part is shown and can't be
+   changed, and a mod's switch leaves its unsynced `data` parts as they are.
+@@ -492,7 +493,7 @@ section 2). A mod without it is run as one that needs version 1.
+ 
+ ### 4.12 The reference mods
+ 
+-Five client mods live in btm's own repository, in its `mods` folder, beside those of `specs/mods.md`, section 4.18. They are
++Six client mods live in btm's own repository, in its `mods` folder, beside those of `specs/mods.md`, section 4.18. They are
+ not part of the base game and run only when a player loads them, or a set lists them. They are written from the
+ descriptions of what the TADR features do. What they do is observable, so it is stated here, with the default settings.
+ 
+@@ -606,8 +607,20 @@ bool setting, on by default: `select_armed`, `idle_builder`, `idle_factory`, `do
+ | `wheel_zoom` | bool | false |
+ | `keys` | bool | true |
+ 
++**Player colours** (`mods/player-colors/`): players in colours the game doesn't have. At the start of a match, and after a change of its
++settings, it gives each player whose setting isn't `game` the colour of that name, or for `custom` the one of the three numbers. `player1` is the
++player of index 0.
++
++| Setting | Type | Default |
++| --- | --- | --- |
++| `player1` to `player10` | choice: game, volt (212, 255, 30), orange (255, 128, 0), pink (255, 105, 180), teal (0, 200, 180), lime (170, 255, 0), magenta (220, 0, 200), cyan (0, 220, 255), brown (139, 69, 19), olive (128, 128, 0), lavender (200, 170, 255), peach (255, 190, 150), crimson (150, 0, 40), pine (0, 90, 70), custom | game |
++| `custom_red`, `custom_green`, `custom_blue` | int, 0 to 255 | 255 |
++
+ ### 4.13 Known gaps
+ 
++- **True colours in drawings.** The draw functions and images take palette indices, so what a script draws in a replaced player colour is in
++  the nearest one of the palette.
++- **Player colours outside a match.** The lobby, the skirmish menu and the screens after a match show the game's ten.
+ - **Moving a queued order** by dragging it, which TADR has, needs a command that the match doesn't have.
+ - Keys can't be set freely: a setting is a bool, an integer or a choice.
+ - A script keeps nothing from one match to the next, and makes no sound.
+@@ -653,6 +666,23 @@ banners, the game's menus and the mod menu are drawn on the screen, at the UI sc
+ 
+ **After the match** the screen keeps its size until something sets another, and the next match starts with both scales 1.
+ 
++### 4.15 Player colours
++
++A script can show a player in any red, green and blue, with `Draw.playerColor`. A match still has the game's ten colours, which the menus,
++the match's text and `View.players` give by their numbers; a script replaces how one is shown on its own player's machine, and changes no
++record, command or hash. The unsynced script of a mod of the set runs on every player's machine, so with synced settings it shows
++the same colours to all.
++
++- **Which.** The colour is that of the player of that index, from 0 to 9; another index is an error. It is kept by the player's number of
++  colour, so two players of one colour are both shown in the new one. A
++  player that has left the match keeps its colour, and can be given one. For a slot that has had no player in the match it does nothing.
++- **When.** From the frame of the call on. It stays until the mod gives another, gives it up, is dropped or starts anew (section 4.10),
++  or the match ends. The colour given last wins, whichever mod gave it; when that one is given up, the last of the other mods' is used.
++  A script can give a new one each frame.
++- **What.** Everything the game draws in the player's colour: the player textures of units, buildings and their debris, the logos of the
++  panels and the score panel, and the dots of the minimap. A replaced colour keeps the shades that light and texture give it (`specs/host-display.md`, "Replaced player
++  colours").
++
+ ## 5. Exactness
+ 
+ Nothing here has to be bit for bit the same on two machines, since nothing here enters the match but as commands. The
+diff --git a/specs/host-display.md b/specs/host-display.md
+index 3941a0b..a6a5f90 100644
+--- a/specs/host-display.md
++++ b/specs/host-display.md
+@@ -1248,6 +1248,25 @@ values `lv` and right values `rv` and `rv.x - lv.x > 0`, the steps are `(rv.u -
+ left, and the pixels from the start to the clip's right column exclusive take the texel at index
+ `(u >> 16) + t(v)` (the texel rule of the textured fill, which is `T(u, v)` of the quad of 4.4 for every texel inside the texture; the key is copied like any other index).
+ 
++#### Replaced player colours
++
++A host can be given a red, green and blue in the place of any of the ten player colours (`specs/client-lua.md`, section 4.15). Without
++one nothing here applies, and no stored frame has one. With one, for a colour `c`:
++
++- **The pictures.** Frame `c` of a player texture, on a model but for a projectile's and as the picture of an item (`shard` and the logos of the panels), and frame `c` of the entries
++  `radlogo` and `nuclogo` of `anims/fx.gaf`, are drawn with other cells. A cell that is the same in more than five of the entry's ten
++  frames as in frame 0 stays as frame `c` has it, and so does a cell of `radlogo` and `nuclogo` that is transparent in either frame. Every other cell takes the index of frame 0 and is **owned** by `c`. Frames
++  of an entry can differ in size: the picture has the size of frame `c`, and a frame has, for a cell beyond its last column or row, the cell
++  of that column or row. An entry with an empty frame, or one in layers, is drawn as without this.
++- **The pixels.** A pixel that takes an owned cell is owned by the same colour. The shade and light tables and the tint keep a pixel's owner. A blend
++  of two pixels is owned as the drawn one, or as the one under it when the drawn one has no owner. The gray table and everything else that
++  is drawn over a pixel leave it with none, but for the copy of a pixel, which has its owner too. The indices are those of the rules above, and tests of an index don't look at the owner.
++- **Kept pictures.** When a colour becomes replaced, or stops being it, the kept pictures of its items are given up, and made anew from the next item that needs them.
++- **The palette.** An owned pixel of index `i` is not shown as entry `i`, but as a shade of the given colour. Let `S(i) = R_i + G_i + B_i`, and `F` be `S(o)`, not
++  below 1 nor above 764, with `o` the index that frame 0 of `32xlogos` has most of, the lowest of equals. Each part `v` of the given colour becomes, with `div` rounding down:
++  `(v * S(i) + F div 2) div F` when `S(i) <= F`, and otherwise `v + ((255 - v) * (S(i) - F) + (765 - F) div 2) div (765 - F)`. So
++  index `o` is the given colour itself, a darker entry is darker, and a lighter one is nearer to white.
++
+ ### 4.8 Audio
+ 
+ This section says what the host does for each sound and music request of the presentation, and how it reads the sound
+diff --git a/specs/host-window.md b/specs/host-window.md
+index 774e27b..89e73f9 100644
+--- a/specs/host-window.md
++++ b/specs/host-window.md
+@@ -218,6 +218,11 @@ there, the window shows the picture, stretched from its own size to the rectangl
+ pixel larger than a window pixel is drawn as a block, with only its edges blended; of smaller ones a window pixel has the mean. A frame with no such
+ picture is shown as above.
+ 
++**Replaced player colours.** A frame can come with a byte for each of its pixels, and for each of the picture under it, that is 0 or the number of
++one of up to ten more palettes, from 1, which come with it too. A pixel with a number takes its colour from that palette in the
++place of the frame's (`specs/host-display.md`, "Replaced player colours"). With such a frame the texture of the indices has two bytes a pixel, and
++the table a row for each palette. A frame without them is shown as above. `host_frame_read` gives the indices and the frame's palette alone.
++
+ **Palette changes.** A call of `host_palette_create`, `host_palette_set` or `host_palette_apply` changes the palette the next
+ redraw uses; the host redraws within the next 100 ms of its clock or at the next presented frame, whichever is first; the redraw needs no call of `host_pump_events` and no present.
+ `host_palette_get` stores the entries last given (four bytes each, the fourth as given). `host_palette_system` stores 256
